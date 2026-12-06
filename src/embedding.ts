@@ -1,13 +1,3 @@
-/**
- * Embedding providers (issue #39).
- *
- * Default (`inl`): the central im-not-llm daemon serving the dense Qwen3-Embedding-0.6B (1024-d), found under
- * `~/.cache/im-not-llm/serve` and reached over its OpenAI route. mailcrawl never starts it: with none running
- * the command fails and says to run `inl serve`. `native` opts into the in-process ONNX embedder (WebGPU/CPU),
- * whose vectors are a different space (cosine 0.90 to 0.96 to the daemon's), so it has its own identity and an
- * index built one way is rebuilt for the other. `legacy-onnx` remains the pre-#39 opt-in profile,
- * `loopback-http` stays as the #31 override, and `tei`/`openai` (#43) talk to standard embedding servers.
- */
 import { readdirSync, readFileSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -19,9 +9,7 @@ export interface Embedder {
   embedQuery(query: string): Promise<number[]>;
 }
 
-/** Registry of native embedding models (MinSync-aligned ids). */
 interface NativeModelProfile {
-  /** Hugging Face repo containing the ONNX export. */
   repo: string;
   dimension: number;
   pooling: "mean" | "last_token";
@@ -75,28 +63,20 @@ export function defaultNativeConfig(overrides: Partial<Omit<NativeEmbedderConfig
   };
 }
 
-/** Zero-config default: the central inl daemon serving the dense model. */
 export function defaultInlConfig(overrides: Partial<Omit<InlEmbedderConfig, "provider">> = {}): InlEmbedderConfig {
   return { provider: "inl", model: overrides.model ?? DEFAULT_NATIVE_MODEL, ...overrides };
 }
 
-/** A dense daemon found through the im-not-llm serve root. */
 export interface InlDaemon {
   host: string;
   port: number;
-  /** Base URL, e.g. `http://127.0.0.1:59000` (IPv6 hosts are bracketed). */
   url: string;
   modelId: string;
   dimension: number;
 }
 
-/** Timeout for the `GET /health` probe when discovering a daemon. */
 export const INL_HEALTH_TIMEOUT_MS = 2000;
 
-/**
- * Root of the im-not-llm state/weight cache: `$HOME/.cache/im-not-llm` on
- * POSIX and `%LOCALAPPDATA%\im-not-llm` on Windows (mirrors inl `cache_root`).
- */
 export function inlCacheRoot(): string {
   if (process.platform === "win32") {
     const localAppData = process.env.LOCALAPPDATA;
@@ -144,14 +124,6 @@ async function fetchHealth(host: string, port: number, timeoutMs: number): Promi
   }
 }
 
-/**
- * Finds the im-not-llm daemon serving a dense model on loopback, per the shared
- * discovery contract: read the `<cache-root>/serve/<instance>` state dirs,
- * keep only loopback hosts, and match `GET /health` on `status: "ok"`, `kind` (a missing
- * kind means dense), and `model_id` (case-insensitive). Directory names are
- * instance keys that consumers cannot interpret and are never matched on.
- * Returns undefined when nothing answers; never starts a daemon.
- */
 export async function discoverInlDaemon(options: { model?: string; kind?: string; serveRoot?: string; timeoutMs?: number } = {}): Promise<InlDaemon | undefined> {
   const serveRoot = options.serveRoot ?? join(inlCacheRoot(), "serve");
   const wantedModel = (options.model ?? DEFAULT_NATIVE_MODEL).toLowerCase();
@@ -168,7 +140,6 @@ export async function discoverInlDaemon(options: { model?: string; kind?: string
     const dir = join(serveRoot, entry.name);
     const host = readTextFile(join(dir, "host")) ?? "127.0.0.1";
     const port = Number(readTextFile(join(dir, "port")));
-    // A directory without a live port (stale lock, in-flight startup) is skipped.
     if (!Number.isInteger(port) || port <= 0) continue;
     if (!isLoopbackHost(host)) continue;
     const health = await fetchHealth(host, port, timeoutMs);
@@ -183,13 +154,6 @@ export async function discoverInlDaemon(options: { model?: string; kind?: string
   return undefined;
 }
 
-/**
- * In-process native embedder. Loads the ONNX model through the native
- * onnxruntime-node binding (no HTTP sidecar), resolving `device: "auto"` to
- * WebGPU first — Metal-backed on Apple Silicon — and falling back to CPU on
- * failure. `embedDocuments` always chunks its input by `batchSize` so no
- * caller can hand the runtime an unbounded batch (issue #37).
- */
 class NativeEmbedder implements Embedder {
   private model?: FeatureExtractionPipeline;
   private modelDevice?: "webgpu" | "cpu";
@@ -201,7 +165,6 @@ class NativeEmbedder implements Embedder {
     return new NativeEmbedder(config, nativeModelProfile(config.model));
   }
 
-  /** Device actually in use after the model loaded ("webgpu" | "cpu"), for diagnostics. */
   get resolvedDevice(): "webgpu" | "cpu" | undefined {
     return this.modelDevice;
   }
@@ -260,7 +223,6 @@ class NativeEmbedder implements Embedder {
   }
 }
 
-/** Legacy opt-in profile: EmbeddingGemma via Transformers.js on CPU (pre-#39 default). */
 class EmbeddingGemma implements Embedder {
   private constructor(private readonly model: FeatureExtractionPipeline) {}
 
@@ -333,10 +295,6 @@ class LoopbackHttpEmbedder implements Embedder {
   }
 }
 
-/**
- * Loopback http URLs are always accepted. Anything else needs the explicit
- * `allowRemote` opt-in and https, because message text leaves the machine.
- */
 function validateEmbeddingUrl(rawUrl: string, allowRemote: boolean): URL {
   const url = new URL(rawUrl);
   const hostname = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
@@ -346,10 +304,8 @@ function validateEmbeddingUrl(rawUrl: string, allowRemote: boolean): URL {
   return url;
 }
 
-/** Texts per HTTP request when the caller sets no `batchSize`. */
 const SERVER_REQUEST_CAP = 32;
 
-/** TEI (`/embed`) and OpenAI-compatible (`/v1/embeddings`) embedding servers. */
 class ServerEmbedder implements Embedder {
   private readonly endpoint: string;
   private readonly apiKey?: string;
@@ -377,12 +333,6 @@ class ServerEmbedder implements Embedder {
     return vectors;
   }
 
-  /**
-   * One vector per text. A server that refuses a request as over its context (HTTP 413) is asked again with
-   * the request halved; a single text it still refuses is cut in two at whitespace, each half is embedded on
-   * its own and the vector is their length-weighted mean, normalized. Chunking keeps texts well inside the
-   * context, so this only runs for text that tokenizes unusually badly (random hangul, digits, emoji).
-   */
   private async requestFitting(texts: string[]): Promise<number[][]> {
     try {
       return await this.request(texts);
@@ -428,7 +378,6 @@ class ServerEmbedder implements Embedder {
   }
 }
 
-/** The server refused the input as too long for its context (HTTP 413); the message is the one callers already saw. */
 class EmbeddingRejectedError extends Error {
   constructor(readonly status: number) {
     super(`embedding provider returned HTTP ${status}`);
@@ -436,7 +385,6 @@ class EmbeddingRejectedError extends Error {
   }
 }
 
-/** Where to cut `text` into two: the whitespace nearest its middle, else exactly the middle. */
 function splitAtWhitespace(text: string): number {
   const middle = Math.floor(text.length / 2);
   const after = text.indexOf(" ", middle);
@@ -447,7 +395,6 @@ function splitAtWhitespace(text: string): number {
   return nearest + 1;
 }
 
-/** Length-weighted mean of two vectors, normalized to unit length like every other embedder here. */
 function meanUnitVector(first: number[], firstLength: number, second: number[], secondLength: number): number[] {
   const mixed = first.map((value, index) => value * firstLength + second[index]! * secondLength);
   const norm = Math.hypot(...mixed) || 1;
@@ -458,7 +405,6 @@ function isVector(value: unknown, dimension: number): value is number[] {
   return Array.isArray(value) && value.length === dimension && value.every((entry) => typeof entry === "number");
 }
 
-/** TEI answers `[[...], ...]`, one vector per input. */
 function teiVectors(payload: unknown, count: number, dimension: number): number[][] {
   if (!Array.isArray(payload) || payload.length !== count) throw new Error("embedding provider returned invalid embeddings");
   const items: unknown[] = payload;
@@ -470,7 +416,6 @@ function teiVectors(payload: unknown, count: number, dimension: number): number[
   return vectors;
 }
 
-/** OpenAI answers `{ data: [{ index, embedding }] }`; order is restored by `index`. */
 function openaiVectors(payload: unknown, count: number, dimension: number): number[][] {
   const data = typeof payload === "object" && payload !== null && "data" in payload ? payload.data : undefined;
   if (!Array.isArray(data) || data.length !== count) throw new Error("embedding provider returned invalid embeddings");
@@ -492,7 +437,6 @@ function openaiVectors(payload: unknown, count: number, dimension: number): numb
 
 const INL_DAEMON_HINT = "start one with `inl serve` (dense Qwen/Qwen3-Embedding-0.6B; weights under ~/.cache/im-not-llm/models)";
 
-/** The daemon is OpenAI-compatible, so mailcrawl reuses the `openai` wire path. */
 function inlServerConfig(source: InlEmbedderConfig, daemon: InlDaemon): ServerEmbedderConfig {
   return {
     provider: "openai",
@@ -506,7 +450,6 @@ function inlServerConfig(source: InlEmbedderConfig, daemon: InlDaemon): ServerEm
   };
 }
 
-/** `inl`: a running daemon is mandatory; never auto-starts one. */
 async function createInlEmbedder(config: InlEmbedderConfig): Promise<Embedder> {
   const daemon = await discoverInlDaemon({ model: config.model });
   if (!daemon) throw new Error(`no running im-not-llm daemon serves model ${config.model}; ${INL_DAEMON_HINT}`);
@@ -524,11 +467,6 @@ export async function createEmbedder(config?: EmbedderConfig): Promise<Embedder>
   return createInlEmbedder(defaultInlConfig());
 }
 
-/**
- * True when `config` reaches the im-not-llm daemon's vector space: the `inl` provider, or an `openai` endpoint
- * on this machine that serves the daemon's Qwen model (what AutoRAG injects). The daemon's port changes on every
- * start and is no part of the space; a remote endpoint or another model never counts.
- */
 function reachesInlSpace(config: EmbedderConfig | undefined): boolean {
   if (config?.provider === "inl") return true;
   if (config?.provider !== "openai" || config.model.toLowerCase() !== DEFAULT_NATIVE_MODEL.toLowerCase()) return false;
@@ -541,16 +479,9 @@ function reachesInlSpace(config: EmbedderConfig | undefined): boolean {
   }
 }
 
-/**
- * Embedder identity for persistence (issue #39: identity is data). Pure and synchronous: never loads the model.
- * Identity is the vector space: `inl` and a loopback `openai` endpoint on the daemon's model share one
- * (the port and the way the daemon is reached are not part of it), the in-process ONNX embedder has its own,
- * because its vectors differ from the daemon's (cosine 0.90 to 0.96 measured on the same texts).
- */
 export function embedderIdentity(config?: EmbedderConfig): EmbedderIdentity {
   if (config === undefined && process.env.MAILCRAWL_EMBEDDER !== "mock" && process.env.NODE_ENV !== "test") return inlIdentity(DEFAULT_NATIVE_MODEL, undefined);
   if (!reachesInlSpace(config)) return embedderIdentityOf(config);
-  // The query prefix only changes how a query is embedded, never a stored vector, so it is not identity.
   const model = config && "model" in config ? config.model : DEFAULT_NATIVE_MODEL;
   return inlIdentity(model, config && "passagePrefix" in config ? config.passagePrefix : undefined);
 }
@@ -611,7 +542,6 @@ function embedderIdentityOf(config?: EmbedderConfig): EmbedderIdentity {
   }
 }
 
-/** Human-readable one-line identity (kept stable for CLI output and tests). */
 export function embeddingModelName(config?: EmbedderConfig): string {
   if (config?.provider === "loopback-http") {
     return `loopback-http:${config.model}:${config.dimension}:${config.url}:${config.queryPrefix ?? ""}:${config.passagePrefix ?? ""}:${config.timeoutMs ?? 30_000}`;
@@ -619,19 +549,16 @@ export function embeddingModelName(config?: EmbedderConfig): string {
   return embedderIdentityLabel(embedderIdentity(config));
 }
 
-/** `provider:model:dimension`, without doubling the native model id prefix. */
 export function embedderIdentityLabel(identity: EmbedderIdentity): string {
   const model = identity.model.startsWith("native:") ? identity.model.slice("native:".length) : identity.model;
   return `${identity.provider}:${model}:${identity.dimension}`;
 }
 
-/** Batch size for the index loop; native defaults to the MinSync-style 4, others to 32. */
 export function embeddingBatchSize(config?: EmbedderConfig): number {
   if (config?.provider === "native") return config.batchSize ?? DEFAULT_NATIVE_BATCH_SIZE;
   return config?.batchSize ?? DEFAULT_BATCH_SIZE;
 }
 
-/** Builds the embedder config from the environment (no flags needed for the default `inl` path). */
 export function embedderConfigFromEnvironment(): EmbedderConfig | undefined {
   if (process.env.MAILCRAWL_EMBEDDER === "mock") return { provider: "mock" };
   const provider = process.env.MAILCRAWL_EMBEDDER_PROVIDER;
@@ -708,8 +635,6 @@ function batchFromEnvironment(): number | undefined {
 }
 
 export function parseNativeDevice(value: string): NativeEmbedderConfig["device"] {
-  // "metal" is accepted as a MinSync-vocabulary alias for the WebGPU device,
-  // which ONNX Runtime backs with Metal on Apple Silicon.
   if (value === "metal") return "webgpu";
   if (value === "auto" || value === "cpu" || value === "webgpu") return value;
   throw new Error(`invalid native device '${value}': expected auto, cpu, webgpu, or metal`);
@@ -721,16 +646,10 @@ export function parseNativeDtype(value: string): NativeDtype {
   throw new Error(`invalid native dtype '${value}': expected ${allowed.join(", ")}`);
 }
 
-/** Legacy config helper used by tests: the pre-#39 default profile. */
 export function legacyEmbedderConfig(): LegacyOnnxConfig {
   return { provider: "legacy-onnx" };
 }
 
-/**
- * Identity of vectors persisted by pre-#39 mailcrawl (JSON-in-SQLite),
- * recoverable only when the legacy EmbeddingGemma profile is explicitly active.
- * Returns undefined for any other stored model, forcing a rebuild.
- */
 export function legacyEmbedderIdentity(model: string, dimension: number): EmbedderIdentity | undefined {
   if (model !== LEGACY_MODEL) return undefined;
   return {

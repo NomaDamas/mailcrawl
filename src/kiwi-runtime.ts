@@ -157,9 +157,7 @@ function resolveWasmFromAnchor(anchor: string): string | undefined {
     if (existsSync(resolved)) return realpathSync(resolved);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "MODULE_NOT_FOUND") {
-      // Fall through to a filesystem walk from this anchor.
     } else if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ERR_INVALID_ARG_VALUE")) {
-      // Fall through.
     } else {
       throw error;
     }

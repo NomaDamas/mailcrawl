@@ -423,7 +423,6 @@ function filters(options: FilterCliOptions): SearchFilters {
 }
 function embedderConfig(options: EmbedOptions): EmbedderConfig {
   if (process.env.MAILCRAWL_EMBEDDER === "mock") return { provider: "mock", batchSize: optionalCount(options.batchSize) };
-  // "local" was the pre-#39 default; it names the same in-process path as "native".
   const provider = options.provider === "local" ? "native" : options.provider ?? "inl";
   if (provider === "loopback-http" || provider === "tei" || provider === "openai") {
     const url = options.embedUrl ?? process.env.MAILCRAWL_EMBED_URL;

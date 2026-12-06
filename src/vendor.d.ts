@@ -7,7 +7,6 @@ declare module "mailparser" {
   export interface ParsedMail {
     headers: Map<string, unknown>;
     subject?: string;
-    /** Raw header lines in source order; mailparser leaves `key` empty for lines it cannot parse. */
     headerLines?: Array<{ key: string; line: string }>;
     from?: AddressObject;
     to?: AddressObject | AddressObject[];

@@ -14,7 +14,6 @@ export interface SemanticIndexReport {
   embedded: number;
   reused: number;
   archiveRevision: string;
-  /** True when the vector table was discarded and rebuilt from scratch. */
   rebuilt: boolean;
 }
 
@@ -35,7 +34,6 @@ export class Archive {
   private operationTail: Promise<void> = Promise.resolve();
   private lexicalRebuildRequired: boolean;
   private readonly embedderConfig?: EmbedderConfig;
-  /** Directory holding `archive.sqlite` (and `semantic.lance`); undefined for `:memory:` archives. */
   private readonly dataDir?: string;
   private store?: SemanticStore;
 
@@ -66,11 +64,6 @@ export class Archive {
     return this.runExclusive(() => this.syncUnlocked(messages, options));
   }
 
-  /**
-   * Stored change-detection state for the files under one files-source root.
-   * State recorded under a different exclusion policy is ignored, so a policy
-   * change re-reads the files instead of leaving them excluded.
-   */
   sourceFileStates(rootKey: string, excludedCategories: string[] = DEFAULT_EXCLUDED_CATEGORIES): Map<string, SourceFileState> {
     const rows = this.db.prepare("SELECT rel_path, size, mtime_ms, failures, failed_entries FROM source_files WHERE root_key = ? AND policy = ?")
       .all(rootKey, policyKey(excludedCategories)) as { rel_path: string; size: number; mtime_ms: number; failures: string; failed_entries: string }[];
@@ -79,7 +72,6 @@ export class Archive {
     }]));
   }
 
-  /** Returns the stored Himalaya envelope fingerprint when the exclusion policy also matches. */
   messageSourceHash(accountId: string, mailbox: string, providerKey: string, excludedCategories: string[] = DEFAULT_EXCLUDED_CATEGORIES): string | undefined {
     const row = this.db.prepare("SELECT source_hash FROM source_message_states WHERE provider_key = ? AND policy = ?")
       .get(scopedId(accountId, mailbox, providerKey), policyKey(excludedCategories)) as { source_hash: string } | undefined;
@@ -96,14 +88,12 @@ export class Archive {
       messageCount: count("messages"),
       chunkCount,
       embeddingBacklog: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count),
-      // Vectors live in the Lance table now; queue-complete rows are committed 1:1 with them.
       vectorCount: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'complete'").get() as { count: number }).count),
       archiveRevision: this.revision(),
       fts: { status: metadata?.version === LEXICAL_ANALYZER_VERSION && ftsRows === chunkCount ? "healthy" : "stale", rows: ftsRows },
     };
   }
 
-  /** Semantic index health from the vector-store identity plus the embedding queue. */
   async semanticSummary(): Promise<SemanticSummary> {
     const stats = this.status();
     const base = { vectorCount: stats.vectorCount, embeddingBacklog: stats.embeddingBacklog, archiveRevision: stats.archiveRevision };
@@ -201,23 +191,6 @@ export class Archive {
     };
   }
 
-  /**
-   * Applies a files-source snapshot: records which file holds which message,
-   * stores per-file change-detection state, and deletes every message whose
-   * last holding file (or mbox entry) disappeared.
-   *
-   * - Stored files at or below a path that could not be listed are kept.
-   * - An unreadable file keeps its links. A partial read replaces the file's
-   *   links only when every message the file held is still present; otherwise
-   *   a newly broken entry may be one of them, so nothing is released and the
-   *   entry stays "new" until it is fixed or deleted.
-   * - With an explicit account (`authoritative`), stored roots of the account
-   *   that are not in this snapshot (a dropped `--path`, a moved or renamed
-   *   root, a changed `--mailbox`) are released, but only by a sync with no
-   *   failure and no unlisted path, stored failures of unchanged files
-   *   included: a broken entry under a moved root may be a message only the
-   *   old root still links. Until then the old root stays registered.
-   */
   private reconcileFiles(snapshot: FilesSnapshot, policy: string): number {
     const reconcile = this.db.transaction(() => {
       const released = new Set<string>();
@@ -262,7 +235,6 @@ export class Archive {
           const missing = (linksOf.all(file.rootKey, file.relPath) as { provider_key: string }[]).some((row) => !reread.has(row.provider_key));
           if (!missing) release(file.rootKey, file.relPath);
           else {
-            // Keep the newly broken entries "new" so the next read is partial too.
             const stored = storedFailedEntries.get(file.rootKey, file.relPath) as { failed_entries: string } | undefined;
             failedEntries = stored ? JSON.parse(stored.failed_entries) as string[] : [];
           }
@@ -332,8 +304,6 @@ export class Archive {
     const existingIdentity = store.readIdentity();
     const orphanedTable = !existingIdentity && (await store.countRows()) > 0;
     if (rebuild || orphanedTable || (existingIdentity && !sameEmbedder(existingIdentity, expected))) {
-      // Identity is data: a mismatch, a missing sidecar next to existing
-      // vectors, or an explicit rebuild discards the table. Never silent reuse.
       if (existingIdentity || rebuild || orphanedTable) {
         await store.drop();
         rebuilt = true;
@@ -376,9 +346,6 @@ export class Archive {
     for (let offset = 0; ; offset += batchSize) {
       const rows = pageQuery.all(batchSize, offset) as ChunkPageRow[];
       if (!rows.length) break;
-      // Reuse is decided against the stored vectors' content hashes, so a
-      // re-enqueued queue row (or a crash between the Lance commit and the
-      // queue commit) never re-embeds an unchanged chunk.
       const storedHashes = await store.contentHashes(rows.map((row) => row.chunk_id));
       const batch: ChunkPageRow[] = [];
       for (const row of rows) {
@@ -406,8 +373,6 @@ export class Archive {
         fromAddress: row.from_address,
       }));
       await store.upsert(docs);
-      // Per-batch commit: the Lance upsert lands first, then the queue rows.
-      // A crash in between re-embeds at most one batch on the next run.
       const commit = this.db.transaction(() => {
         for (const doc of docs) {
           completeQueueRow.run(doc.chunkId);
@@ -421,7 +386,6 @@ export class Archive {
     return { embedded, reused, archiveRevision: this.revision(), rebuilt };
   }
 
-  /** Vector rows left behind by removed messages are swept at index time. */
   private async sweepOrphanedVectors(store: SemanticStore): Promise<void> {
     const chunkIds = new Set((this.db.prepare("SELECT chunk_id FROM chunks").all() as { chunk_id: string }[]).map((row) => row.chunk_id));
     const stored = await store.listChunkIds();
@@ -497,7 +461,6 @@ export class Archive {
       throw new Error(`semantic index embedder mismatch: indexed with ${embedderIdentityLabel(identity)}, active embedder is ${embedderIdentityLabel(expected)}; run mailcrawl index to rebuild`);
     }
     const queryVector = await (await this.getEmbedder()).embedQuery(query);
-    // `to` lives in SQLite json_each, so it cannot be a Lance predicate: over-fetch, then post-filter.
     const fetchLimit = filters.to ? Math.min(limit * 10, 1000) : limit;
     const hits = await store.query(queryVector, filters, fetchLimit);
     if (!hits.length) return [];
@@ -541,10 +504,6 @@ export class Archive {
       .map(({ hit, score }) => ({ ...hit, score }));
   }
 
-  /**
-   * Exact substring or regex grep over parsed email chunks (subject, latest body, quoted body,
-   * and extracted attachment text) with zero tokenization or model invocation.
-   */
   grep(pattern: string, options: GrepOptions = {}): GrepHit[] {
     if (!pattern) throw new Error("empty grep pattern");
     const flags = options.ignoreCase ? "i" : "";
@@ -564,7 +523,6 @@ export class Archive {
     const params: unknown[] = [];
     addFilters(clauses, params, filters);
 
-    // Push a coarse SQLite LIKE prefilter for literal patterns to avoid full JS scan of non-matching rows.
     if (options.literal) {
       const escaped = pattern.replace(/[\\%_]/g, "\\$&");
       const likePattern = `%${escaped}%`;
@@ -589,7 +547,6 @@ export class Archive {
       let countForMsg = existingCount;
       const toList = JSON.parse(row.to_addresses) as string[];
 
-      // Match subject at most once per message.
       if (!subjectMatched.has(row.message_id) && matcher.test(row.subject)) {
         subjectMatched.add(row.message_id);
         countForMsg += 1;
@@ -758,7 +715,6 @@ export class Archive {
     for (const row of rows) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(row.rowid);
     for (const language of lexicalFields()) this.db.prepare(`DELETE FROM chunks_fts_${language} WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE message_id = (SELECT message_id FROM messages WHERE provider_key = ?))`).run(providerKey);
     this.db.prepare("DELETE FROM embedding_queue WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE message_id = (SELECT message_id FROM messages WHERE provider_key = ?))").run(providerKey);
-    // Stale vector rows are swept from the Lance table at the next index run.
     this.db.prepare("DELETE FROM messages WHERE provider_key = ?").run(providerKey);
   }
 
@@ -812,7 +768,6 @@ export class Archive {
     return this.embedder;
   }
 
-  /** Opens (and creates if needed) the semantic vector store for indexing. */
   private async getStore(): Promise<SemanticStore> {
     if (this.store) return this.store;
     if (this.dataDir === undefined) {
@@ -824,7 +779,6 @@ export class Archive {
     return this.store;
   }
 
-  /** Opens the store only when one already exists; read paths never create. */
   private async findStore(): Promise<SemanticStore | undefined> {
     if (this.store) return this.store;
     if (this.dataDir === undefined) return undefined;
@@ -908,8 +862,6 @@ function migrate(db: Database.Database): void {
     body_quoted, forwarded_text, attachment_text,
     tokenize = 'unicode61'
   );`);
-  // Legacy (pre-#39) semantic_vectors table: add the model column when an old
-  // archive still carries it, so indexSemantic can import or discard it.
   const legacyVectorsPresent = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_vectors'").get() !== undefined;
   if (legacyVectorsPresent) {
     const vectorColumns = db.prepare("PRAGMA table_info(semantic_vectors)").all() as Array<{ name: string }>;
@@ -950,7 +902,6 @@ function addFilters(clauses: string[], params: unknown[], filters: SearchFilters
 
 const DEFAULT_EXCLUDED_CATEGORIES = ["spam", "promotions"];
 
-/** Canonical form of an exclusion policy, stored with files-source state. */
 function policyKey(excludedCategories: string[]): string {
   return JSON.stringify([...new Set(excludedCategories.map(normalizeCategory))].sort());
 }
