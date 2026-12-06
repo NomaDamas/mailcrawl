@@ -7,44 +7,31 @@ import { hash } from "./util.js";
 
 const execFileAsync = promisify(execFile);
 
-/** Default number of simultaneous `himalaya message read` processes. */
 export const DEFAULT_READ_CONCURRENCY = 4;
 
-/** Default number of attempts per message read, including the first one. */
 export const DEFAULT_RETRY_ATTEMPTS = 3;
 
-/** Default backoff before the second read attempt; doubles per round. */
 export const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 
-/** Default deadline for each individual `himalaya message read` attempt. */
 export const DEFAULT_READ_TIMEOUT_MS = 30_000;
 
-/** Executes one himalaya invocation; replaced by tests. */
 export type HimalayaExec = (args: string[], maxBuffer: number, timeoutMs?: number) => Promise<{ stdout: string; stderr?: string }>;
 
 export interface HimalayaCollectOptions {
-  /** Returns the persisted envelope fingerprint for an unscoped provider key. */
   previous?: (providerKey: string) => string | undefined;
-  /** Called after each successful read so callers can persist partial progress. */
   checkpoint?: (message: MailMessage) => Promise<void>;
 }
 
 export interface HimalayaReadOptions {
-  /** Simultaneous message reads; defaults to DEFAULT_READ_CONCURRENCY. */
   concurrency?: number;
-  /** Attempts per message read, including the first one; defaults to DEFAULT_RETRY_ATTEMPTS. */
   retryAttempts?: number;
-  /** Backoff before the second attempt, doubling per round; defaults to DEFAULT_RETRY_BASE_DELAY_MS. */
   retryBaseDelayMs?: number;
-  /** Deadline for each read attempt; defaults to DEFAULT_READ_TIMEOUT_MS. */
   readTimeoutMs?: number;
   exec?: HimalayaExec;
 }
 
 export interface MailSource {
-  /** Messages that could be read, plus one record per message that could not. */
   collect(): Promise<SourceReadResult>;
-  /** Strict variant of `collect()`: rejects when any message could not be read. */
   list(): Promise<MailMessage[]>;
 }
 
@@ -81,7 +68,6 @@ export class HimalayaSource implements MailSource {
     return messages;
   }
 
-  /** Reads only new or changed envelopes through a bounded pool, retrying failed reads in later rounds. */
   private async readPage(envelopes: HimalayaEnvelope[], options: HimalayaCollectOptions): Promise<SourceReadResult> {
     const keys = envelopes.map(envelopeKey);
     const sourceHashes = envelopes.map((envelope) => hash(JSON.stringify(envelope)));
@@ -156,7 +142,6 @@ export class HimalayaSource implements MailSource {
   }
 }
 
-/** Runs `worker` over `items` with at most `limit` workers in flight, preserving input order. */
 export async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
@@ -169,8 +154,6 @@ export async function mapWithConcurrency<T, R>(items: readonly T[], limit: numbe
       try {
         results[index] = await worker(items[index]);
       } catch (error) {
-        // A failed page must not keep spawning provider processes for the
-        // items that were never read; only the in-flight workers finish.
         stopped = true;
         throw error;
       }
@@ -228,7 +211,6 @@ async function runHimalaya(args: string[], maxBuffer: number, operation: string,
   }
 }
 
-/** Keeps himalaya's own stderr in the surfaced error so throttling is distinguishable from a malformed message. */
 function stderrDetail(error: unknown): string {
   const stderr = (error as { stderr?: unknown } | null | undefined)?.stderr;
   if (typeof stderr !== "string") return "";

@@ -8,18 +8,12 @@ import type { MailSource } from "./source.js";
 import { parsedAttachments } from "./normalize.js";
 import { makeId } from "./util.js";
 
-/** Messages (one `.eml` file, or one entry of an mbox) larger than this are reported and skipped. */
 export const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 
-/** Body text beyond this many characters is truncated before indexing. */
 export const MAX_BODY_CHARS = 1_000_000;
 
 const MAIL_KIND_BY_EXTENSION: Record<string, "eml" | "mbox"> = { ".eml": "eml", ".mbox": "mbox", ".mbx": "mbox" };
 
-/**
- * `.eml` → eml; `.mbox`/`.mbx` → mbox; and the extensionless `mbox` file inside
- * an Apple Mail export bundle (`Inbox.mbox/mbox`) → mbox.
- */
 function mailKind(path: string): "eml" | "mbox" | undefined {
   const extension = extname(path).toLowerCase();
   if (Object.hasOwn(MAIL_KIND_BY_EXTENSION, extension)) return MAIL_KIND_BY_EXTENSION[extension];
@@ -28,29 +22,16 @@ function mailKind(path: string): "eml" | "mbox" | undefined {
 
 export interface FilesReadResult extends SourceReadResult {
   snapshot: FilesSnapshot;
-  /** Path-opaque labels of messages skipped because an earlier file in this sync supplied the same provider key. */
   duplicates: string[];
 }
 
 export interface FilesSourceOptions {
   paths: string[];
   account?: string;
-  /** Overrides the per-file mailbox (mbox file stem, or the directory holding an `.eml`). */
   mailbox?: string;
-  /** Stored state for files under a root, keyed by root-relative path; unchanged files are not re-read. */
   previous?: (rootKey: string) => Map<string, SourceFileState>;
 }
 
-/**
- * Reads `.eml` files and `.mbox`/`.mbx` archives (including Apple Mail
- * `X.mbox/mbox` bundles) from disk.
- *
- * Provider identity is the `Message-ID` header, or the SHA-256 of the raw
- * message bytes when the header is missing, so a re-sync of unchanged mail is
- * a no-op and an mbox append adds exactly the appended message. Diagnostics
- * name files relative to the `--path` root (`<root name>/<relative path>`),
- * never by absolute path.
- */
 export class FilesSource implements MailSource {
   readonly account: string;
 
@@ -70,8 +51,6 @@ export class FilesSource implements MailSource {
     const seen = new Set<string>();
     for (const input of this.options.paths) {
       const root = await resolveRoot(input);
-      // The mailbox override is part of the root identity: re-running with a
-      // different --mailbox must re-read files instead of trusting stale state.
       const rootKey = makeId(this.account, this.options.mailbox ?? "", root.path);
       rootKeys.push(rootKey);
       const previous = this.options.previous?.(rootKey) ?? new Map<string, SourceFileState>();
@@ -94,16 +73,11 @@ export class FilesSource implements MailSource {
           failures.push(...stored.failures);
           continue;
         }
-        // mbox: file stem, or the bundle stem for Apple Mail `Inbox.mbox/mbox`; eml: holding directory.
         const mboxPath = basename(file.path) === "mbox" ? dirname(file.path) : file.path;
         const mailbox = this.options.mailbox
           ?? (file.kind === "eml" ? basename(dirname(file.path)) : basename(mboxPath, extname(mboxPath)) || "files");
         const accept = (entry: ReadEntry): void => {
           if ("error" in entry) {
-            // A malformed .eml holds no other message, so its previous message is
-            // released. A newly failing mbox entry may be a previously indexed
-            // message, so that read removes nothing; an entry that failed last
-            // time with the same bytes keeps the read authoritative.
             if (entry.unreadable) snapshot.status = "unreadable";
             else if (entry.entryKey && !knownFailures.has(entry.entryKey) && snapshot.status === "complete") snapshot.status = "partial";
             if (entry.entryKey) snapshot.failedEntries.push(entry.entryKey);
@@ -112,8 +86,6 @@ export class FilesSource implements MailSource {
             failures.push(failure);
             return;
           }
-          // Every file that holds a message is attributed, duplicates included,
-          // so the message survives until the last file holding it disappears.
           snapshot.messages.push({ mailbox, providerKey: entry.message.providerKey });
           const scoped = `${mailbox}\0${entry.message.providerKey}`;
           if (seen.has(scoped)) {
@@ -127,9 +99,6 @@ export class FilesSource implements MailSource {
         else await readMbox(file, accept);
       }
     }
-    // A derived account (the first --path name) may collide across unrelated
-    // exports (`personal/Takeout`, `work/Takeout`), so only an explicit
-    // --account makes the sync authoritative over the account's other roots.
     const snapshot = { accountId: this.account, authoritative: this.options.account !== undefined, rootKeys, files, unlisted };
     return { messages, failures, unchanged: 0, duplicates, snapshot };
   }
@@ -144,7 +113,6 @@ export class FilesSource implements MailSource {
 interface MailFile {
   path: string;
   relPath: string;
-  /** `<root name>/<relative path>`: the only file name that appears in diagnostics. */
   label: string;
   kind: "eml" | "mbox";
   size: number;
@@ -152,7 +120,6 @@ interface MailFile {
 }
 
 type ParsedEntry = Omit<MailMessage, "accountId" | "mailbox">;
-/** `entryKey` identifies a failed mbox entry by content, so the same broken entry is recognized on the next read. */
 type ReadEntry = { label: string; message: ParsedEntry } | { label: string; error: string; unreadable?: boolean; entryKey?: string };
 
 async function resolveRoot(input: string): Promise<{ path: string; name: string; isFile: boolean }> {
@@ -171,7 +138,6 @@ interface ListingFailure {
   error: string;
 }
 
-/** Lists mail files under a root. A directory or file that cannot be listed or stat'ed is reported, never fatal. */
 async function listMailFiles(root: { path: string; name: string; isFile: boolean }): Promise<{ files: MailFile[]; failures: ListingFailure[] }> {
   const failures: ListingFailure[] = [];
   const relOf = (path: string): string => root.isFile ? basename(path) : relative(root.path, path).split(sep).join("/");
@@ -198,7 +164,6 @@ async function listMailFiles(root: { path: string; name: string; isFile: boolean
   return { files, failures };
 }
 
-/** Recursively lists regular files (following file symlinks, never directory symlinks), sorted for deterministic duplicate resolution. */
 async function walk(directory: string, onError: (path: string, error: unknown) => void): Promise<string[]> {
   let entries;
   try {
@@ -232,11 +197,6 @@ async function readEml(file: MailFile, accept: (entry: ReadEntry) => void): Prom
   accept(await parseEntry(file.label, raw));
 }
 
-/**
- * Streams an mbox (mboxo or mboxrd). A message starts at a `From ` line at the
- * start of the file or after a blank line; `>From ` quoting is undone by one
- * level (mboxrd), which is also correct for mboxo's single-level escaping.
- */
 async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Promise<void> {
   let ordinal = 0;
   let current: { lines: Buffer[]; bytes: number; envelope: string; oversize: boolean } | undefined;
@@ -253,7 +213,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
       return;
     }
     let raw = Buffer.concat(message.lines, message.bytes);
-    // The blank line before the next separator belongs to the mbox framing.
     if (raw.subarray(-4).equals(CRLF_CRLF)) raw = raw.subarray(0, -2);
     else if (raw.subarray(-2).equals(LF_LF)) raw = raw.subarray(0, -1);
     const entry = await parseEntry(label, raw, envelopeDate(message.envelope));
@@ -261,7 +220,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
   };
 
   const onLine = async (line: Buffer): Promise<void> => {
-    // An editor-added UTF-8 BOM before the first separator is not content.
     if (ordinal === 0 && !current && line.subarray(0, 3).equals(UTF8_BOM)) line = line.subarray(3);
     const isSeparator = previousBlank && line.subarray(0, 5).equals(FROM_PREFIX);
     previousBlank = line.length === 1 ? line[0] === LF : line.length === 2 && line[0] === CR && line[1] === LF;
@@ -299,7 +257,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
       if (notMbox) break;
       carry = start < buffer.length ? Buffer.from(buffer.subarray(start)) : undefined;
       if (carry && carry.length > MAX_MESSAGE_BYTES) {
-        // A single line longer than the message cap: count it toward the current message without buffering it.
         if (current) {
           current.oversize = true;
           current.lines = [];
@@ -314,8 +271,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
     return;
   }
   if (notMbox) {
-    // Unreadable, not complete: an indexed mbox whose head gained stray bytes
-    // must keep its messages instead of releasing all of them.
     accept({ label: file.label, error: "not an mbox file: content before the first From_ separator", unreadable: true });
     return;
   }
@@ -331,7 +286,6 @@ async function parseEntry(label: string, raw: Buffer, fallbackDate?: string): Pr
   }
   if (!parsed.headers || parsed.headers.size === 0) return { label, error: "message has no parseable headers" };
   const header = parsed.messageId?.trim();
-  // `Message-ID: <>` is not an identity; distinct messages carrying it must not collapse into one.
   const messageId = header && header !== "<>" ? header : undefined;
   return {
     label,
@@ -359,11 +313,6 @@ function headerDate(parsed: ParsedMail): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-/**
- * `From sender@example.com Mon Jan  1 00:00:00 2024` → ISO date. The From_
- * line carries an asctime date in UTC; without an explicit zone it must not be
- * read in the host's local time zone.
- */
 function envelopeDate(envelope: string): string | undefined {
   const rest = envelope.split(/\s+/).slice(2).join(" ");
   if (!rest) return undefined;
@@ -377,11 +326,6 @@ function addresses(value: AddressObject | AddressObject[] | undefined): string[]
     .filter(Boolean);
 }
 
-/**
- * Gmail Takeout writes `X-Gmail-Labels: Inbox,Category Promotions,"a, b"`.
- * Category labels are mapped to the Gmail API form (`CATEGORY_PROMOTIONS`) so
- * the default spam/promotions exclusion applies as it does for live Gmail.
- */
 function gmailLabels(value: unknown): string[] {
   if (typeof value !== "string" || !value.trim()) return [];
   const labels = [...value.matchAll(/"((?:[^"\\]|\\.)*)"|([^,]+)/g)]

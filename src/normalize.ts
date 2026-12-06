@@ -2,7 +2,6 @@ import { simpleParser, type ParsedMail } from "mailparser";
 import type { AttachmentInput, MailMessage, NormalizedMessage } from "./types.js";
 import { hash, makeId, normalizeSubject } from "./util.js";
 
-/** Text-like attachments larger than this keep only their metadata. */
 const MAX_ATTACHMENT_TEXT_BYTES = 1_000_000;
 
 export async function normalizeMessage(input: MailMessage): Promise<NormalizedMessage> {
@@ -51,7 +50,6 @@ export async function normalizeMessage(input: MailMessage): Promise<NormalizedMe
   };
 }
 
-/** Maps mailparser attachments to archive inputs; text bodies are kept only for bounded text parts. */
 export function parsedAttachments(parsed: ParsedMail): AttachmentInput[] {
   return (parsed.attachments || []).map((attachment) => {
     const mimeType = attachment.contentType || "application/octet-stream";
@@ -71,11 +69,6 @@ function normalizeCategory(value: string): string {
   return value.trim().toLocaleLowerCase().replace(/^category[_-]/, "").replace(/^label[_-]/, "");
 }
 
-/**
- * Splits at the first reply marker line. `latest` is the original text before
- * the marker; deriving it from the trimmed quote's length left a stray
- * character whenever the quote ended in whitespace.
- */
 function splitQuoted(text: string): { latest: string; quoted: string } {
   const lines = text.split(/\r?\n/);
   const marker = lines.findIndex((line) =>
