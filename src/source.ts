@@ -133,8 +133,11 @@ export class HimalayaSource implements MailSource {
     const args = this.baseArgs();
     args.push("--json", "message", "read", id, "--raw");
     const { stdout } = await this.run(args, 32 * 1024 * 1024, "message read", Math.max(1, Math.floor(this.readOptions.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS)));
-    const payload = JSON.parse(stdout) as { message?: string };
-    return payload.message ?? stdout;
+    const payload = JSON.parse(stdout) as { message?: unknown; data?: unknown };
+    // Himalaya 2 answers `{ "message": "<MIME>" }`; Himalaya 3 answers `{ "data": "<base64 MIME>" }`.
+    if (typeof payload.message === "string") return payload.message;
+    if (typeof payload.data === "string") return Buffer.from(payload.data, "base64").toString("utf8");
+    throw new Error("himalaya message read returned neither a raw message nor base64 data");
   }
 
   private run(args: string[], maxBuffer: number, operation: string, timeoutMs?: number): Promise<{ stdout: string }> {
@@ -163,7 +166,7 @@ export async function mapWithConcurrency<T, R>(items: readonly T[], limit: numbe
 }
 
 function envelopeKey(envelope: HimalayaEnvelope): string {
-  return String(envelope.id ?? envelope.uid ?? envelope["message-id"]);
+  return String(envelope.id ?? envelope.uid ?? envelope["message-id"] ?? envelope.messageId);
 }
 
 function delay(ms: number): Promise<void> {
@@ -175,8 +178,8 @@ function envelopeMessage(account: string, mailbox: string, envelope: HimalayaEnv
     accountId: account,
     mailbox,
     providerKey,
-    messageId: envelope["message-id"],
-    inReplyTo: envelope["in-reply-to"]?.[0],
+    messageId: envelope["message-id"] ?? envelope.messageId,
+    inReplyTo: (envelope["in-reply-to"] ?? envelope.inReplyTo)?.[0],
     subject: envelope.subject ?? "",
     from: address(envelope.from),
     to: addresses(envelope.to),
@@ -226,6 +229,9 @@ interface HimalayaEnvelope {
   uid?: string | number;
   "message-id"?: string;
   "in-reply-to"?: string[];
+  /** Himalaya 3 spells these in camelCase. */
+  messageId?: string;
+  inReplyTo?: string[];
   subject?: string;
   from?: unknown;
   to?: unknown;
