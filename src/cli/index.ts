@@ -68,12 +68,8 @@ program
           paths: options.path, account: options.account, mailbox: options.mailbox,
           previous: (rootKey) => archive.sourceFileStates(rootKey, excludedCategories),
         });
-        const { messages, failures, duplicates, snapshot } = await source.collect();
-        if (messages.length === 0 && failures.length > 0 && snapshot.files.every((file) => file.changed && file.messages.length === 0)) {
-          throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read: ${failures.slice(0, 3).map((failure) => failure.providerKey).join(", ")}`);
-        }
-        const report = await archive.sync(messages, { excludedCategories, files: snapshot });
-        output({ ...report, account: source.account, files: snapshot.files.length, filesRead: snapshot.files.filter((file) => file.changed).length, duplicates, failures }, options.json);
+        const report = await syncFilesStreamed(archive, source, excludedCategories);
+        output(report, options.json);
         return;
       }
       if (options.source === "himalaya") {
@@ -525,6 +521,61 @@ function collect(value: string, previous: string[]): string[] {
   return previous.concat(value.toLocaleLowerCase());
 }
 
+async function syncFilesStreamed(
+  archive: Archive,
+  source: FilesSource,
+  excludedCategories: string[],
+): Promise<Record<string, unknown>> {
+  let added = 0;
+  let updated = 0;
+  let deleted = 0;
+  let unchanged = 0;
+  let excluded = 0;
+  const excludedByReason: Record<string, number> = {};
+  const touchedThreadIds = new Set<string>();
+  const { failures, duplicates, snapshot, filesRead, messagesRead } = await source.collect({
+    checkpointBatchSize: 200,
+    checkpoint: async (batch) => {
+      const partial = await archive.sync(batch.messages, {
+        excludedCategories,
+        touchedThreadIds,
+        filesCheckpoint: {
+          accountId: batch.accountId,
+          rootKeys: batch.rootKeys,
+          files: batch.files,
+        },
+      });
+      added += partial.added;
+      updated += partial.updated;
+      deleted += partial.deleted;
+      unchanged += partial.unchanged;
+      excluded += partial.excluded;
+      for (const [reason, count] of Object.entries(partial.excludedByReason)) {
+        excludedByReason[reason] = (excludedByReason[reason] ?? 0) + count;
+      }
+    },
+  });
+  if (messagesRead === 0 && failures.length > 0 && filesRead === snapshot.files.length) {
+    throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read: ${failures.slice(0, 3).map((failure) => failure.providerKey).join(", ")}`);
+  }
+  const final = await archive.sync([], { excludedCategories, touchedThreadIds, files: snapshot });
+  deleted += final.deleted;
+  return {
+    ...final,
+    added,
+    updated,
+    deleted,
+    unchanged,
+    excluded,
+    excludedByReason,
+    account: source.account,
+    files: snapshot.files.length,
+    filesRead,
+    duplicates,
+    failures,
+  };
+}
+
 async function syncSingleLocalClient(
   archive: Archive,
   clientId: LocalMailClientId,
@@ -551,20 +602,8 @@ async function syncSingleLocalClient(
     includeExtensionlessMbox: clientId === "thunderbird",
     previous: (rootKey) => archive.sourceFileStates(rootKey, excludedCategories),
   });
-  const { messages, failures, duplicates, snapshot } = await source.collect();
-  if (messages.length === 0 && failures.length > 0 && snapshot.files.every((file) => file.changed && file.messages.length === 0)) {
-    throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read: ${failures.slice(0, 3).map((failure) => failure.providerKey).join(", ")}`);
-  }
-  const report = await archive.sync(messages, { excludedCategories, files: snapshot });
-  return {
-    ...report,
-    account: source.account,
-    client: clientId,
-    files: snapshot.files.length,
-    filesRead: snapshot.files.filter((file) => file.changed).length,
-    duplicates,
-    failures,
-  };
+  const report = await syncFilesStreamed(archive, source, excludedCategories);
+  return { ...report, client: clientId };
 }
 
 async function syncLocalClient(

@@ -231,7 +231,14 @@ export interface FilesSnapshot {
   unlisted: UnlistedPath[];
 }
 
+export interface FilesCheckpoint {
+  accountId: string;
+  rootKeys: string[];
+  files: SourceFileSnapshot[];
+}
+
 export interface SyncOptions extends ClassificationPolicy {
   files?: FilesSnapshot;
+  filesCheckpoint?: FilesCheckpoint;
   touchedThreadIds?: Set<string>;
 }

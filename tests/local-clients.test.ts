@@ -93,6 +93,94 @@ describe("Apple Mail .emlx support", () => {
     expect(result.messages[0].mailbox).toBe("INBOX");
     expect(result.messages[0].text).toContain("50000 KRW");
   });
+
+  it("normalizes macOS NFD Korean .mbox folder names to NFC", async () => {
+    const nfdMbox = `${"전체보관함".normalize("NFD")}.mbox`;
+    const messagesDir = join(workDir, "Library", "Mail", "V10", "ACC-KO", nfdMbox, "GUID", "Data", "0", "Messages");
+    mkdirSync(messagesDir, { recursive: true });
+    writeFileSync(
+      join(messagesDir, "202.emlx"),
+      makeEmlx("From: shop@example.kr\r\nTo: me@example.kr\r\nSubject: 영수증 안내\r\nMessage-ID: <nfd-202@example.kr>\r\nDate: Tue, 02 Dec 2026 10:00:00 +0000\r\n\r\n결제 완료.\r\n"),
+    );
+
+    const source = new FilesSource({ paths: [join(workDir, "Library", "Mail")], account: "apple-mail" });
+    const result = await source.collect();
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0].mailbox).toBe("전체보관함");
+  });
+
+  it("resolves friendly Apple Mail account names from Accounts4.sqlite and skips On My Mac when real accounts exist", async () => {
+    mkdirSync(join(workDir, "Library", "Mail", "V10", "UUID-ICLOUD", "INBOX.mbox"), { recursive: true });
+    mkdirSync(join(workDir, "Library", "Mail", "V10", "UUID-LOCAL", "INBOX.mbox"), { recursive: true });
+    const accountsDir = join(workDir, "Library", "Accounts");
+    mkdirSync(accountsDir, { recursive: true });
+    const db = new Database(join(accountsDir, "Accounts4.sqlite"));
+    try {
+      db.exec(`
+        CREATE TABLE ZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZPARENTACCOUNT INTEGER, ZIDENTIFIER TEXT, ZUSERNAME TEXT, ZACCOUNTDESCRIPTION TEXT);
+      `);
+      db.prepare("INSERT INTO ZACCOUNT VALUES (1, NULL, 'PARENT-1', 'Alice@iCloud.com', 'iCloud')").run();
+      db.prepare("INSERT INTO ZACCOUNT VALUES (2, 1, 'UUID-ICLOUD', NULL, 'Apple Mail')").run();
+      db.prepare("INSERT INTO ZACCOUNT VALUES (3, NULL, 'UUID-LOCAL', NULL, 'On My Mac')").run();
+    } finally {
+      db.close();
+    }
+
+    const report = await detectLocalMailClients({ home: workDir, platform: "darwin", env: {} });
+    const appleMail = report.clients.find((c) => c.id === "apple-mail");
+    expect(appleMail?.accounts).toEqual(["alice@icloud.com"]);
+  });
+
+  it("streams FilesSource in batches via checkpoint and skips already-checkpointed files on resume", async () => {
+    const messagesDir = join(workDir, "Library", "Mail", "V10", "ACC-STREAM", "INBOX.mbox", "Data", "Messages");
+    mkdirSync(messagesDir, { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      writeFileSync(
+        join(messagesDir, `${i}.emlx`),
+        makeEmlx(`From: s${i}@example.com\r\nTo: me@example.com\r\nSubject: Stream ${i}\r\nMessage-ID: <stream-${i}@example.com>\r\nDate: Tue, 02 Dec 2026 10:0${i}:00 +0000\r\n\r\nStream body ${i}.\r\n`),
+      );
+    }
+
+    const archive = new Archive();
+    try {
+      const batchSizes: number[] = [];
+      const source1 = new FilesSource({
+        paths: [join(workDir, "Library", "Mail")],
+        account: "apple-mail",
+        previous: (rootKey) => archive.sourceFileStates(rootKey),
+      });
+      const res1 = await source1.collect({
+        checkpointBatchSize: 2,
+        checkpoint: async (batch) => {
+          batchSizes.push(batch.messages.length);
+          await archive.sync(batch.messages, {
+            filesCheckpoint: { accountId: batch.accountId, rootKeys: batch.rootKeys, files: batch.files },
+          });
+        },
+      });
+      await archive.sync([], { files: res1.snapshot });
+      expect(batchSizes).toEqual([2, 2, 1]);
+      expect(res1.filesRead).toBe(5);
+      expect(res1.messagesRead).toBe(5);
+
+      const source2 = new FilesSource({
+        paths: [join(workDir, "Library", "Mail")],
+        account: "apple-mail",
+        previous: (rootKey) => archive.sourceFileStates(rootKey),
+      });
+      let batches2 = 0;
+      const res2 = await source2.collect({
+        checkpointBatchSize: 2,
+        checkpoint: async () => {
+          batches2 += 1;
+        },
+      });
+      expect(res2.filesRead).toBe(0);
+      expect(batches2).toBe(0);
+    } finally {
+      archive.close();
+    }
+  });
 });
 
 describe("Thunderbird extensionless mbox support", () => {
@@ -164,15 +252,22 @@ describe("Mailspring SQLite support", () => {
     const msDir = join(workDir, "Library", "Application Support", "Mailspring");
     const dbPath = join(msDir, "edgehill.db");
     mkdirSync(msDir, { recursive: true });
-    writeFileSync(join(msDir, "config.json"), JSON.stringify({ accounts: [{ emailAddress: "RealUser@Example.com" }] }));
+    writeFileSync(join(msDir, "config.json"), JSON.stringify({ "*": { accounts: [{ emailAddress: "RealUser@Example.com" }] } }));
 
     const db = new Database(dbPath);
     try {
       db.exec(`
+        CREATE TABLE Account (id VARCHAR(40) PRIMARY KEY, data BLOB, accountId VARCHAR(8), email_address TEXT);
         CREATE TABLE Folder (id TEXT PRIMARY KEY, data TEXT, accountId TEXT, version INTEGER, path TEXT, role TEXT);
         CREATE TABLE Message (id TEXT PRIMARY KEY, data TEXT, accountId TEXT, version INTEGER, headerMessageId TEXT, subject TEXT, gMsgId TEXT, date INTEGER, draft INTEGER, unread INTEGER, starred INTEGER, threadId TEXT);
         CREATE TABLE MessageBody (id TEXT PRIMARY KEY, value TEXT, fetchedAt TEXT);
       `);
+      db.prepare("INSERT INTO Account VALUES (?, ?, ?, ?)").run(
+        "acc-1",
+        Buffer.from(JSON.stringify({ emailAddress: "BlobAccount@Example.com" }), "utf8"),
+        "acc-1",
+        "DbAccount@Example.com",
+      );
       db.prepare("INSERT INTO Folder VALUES (?, ?, ?, ?, ?, ?)").run(
         "fld-inbox",
         JSON.stringify({ path: "INBOX", role: "inbox" }),
@@ -220,7 +315,9 @@ describe("Mailspring SQLite support", () => {
     const ms = detected.clients.find((c) => c.id === "mailspring");
     expect(ms?.detected).toBe(true);
     expect(ms?.readable).toBe(true);
-    expect(ms?.accounts).toEqual(["realuser@example.com"]);
+    expect(ms?.accounts).toContain("realuser@example.com");
+    expect(ms?.accounts).toContain("dbaccount@example.com");
+    expect(ms?.accounts).toContain("blobaccount@example.com");
 
     const source = new MailspringSource({ dbPath, account: "mailspring" });
     const result = await source.collect();

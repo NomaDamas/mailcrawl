@@ -47,6 +47,40 @@ function isPermissionDenied(error: unknown): boolean {
   return code === "EPERM" || code === "EACCES";
 }
 
+function resolveAppleMailAccountLabels(home: string, ids: readonly string[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  if (ids.length === 0) return labels;
+  const accountsDbPath = join(home, "Library", "Accounts", "Accounts4.sqlite");
+  if (!existsSync(accountsDbPath)) return labels;
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(accountsDbPath, { readonly: true, fileMustExist: true });
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT c.ZIDENTIFIER AS id,
+                COALESCE(NULLIF(c.ZUSERNAME, ''), NULLIF(p.ZUSERNAME, '')) AS username,
+                COALESCE(NULLIF(c.ZACCOUNTDESCRIPTION, ''), NULLIF(p.ZACCOUNTDESCRIPTION, '')) AS label
+         FROM ZACCOUNT c
+         LEFT JOIN ZACCOUNT p ON p.Z_PK = c.ZPARENTACCOUNT
+         WHERE c.ZIDENTIFIER IN (${placeholders})`,
+      )
+      .all(...ids) as Array<{ id?: string; username?: string | null; label?: string | null }>;
+    for (const row of rows) {
+      if (typeof row.id !== "string") continue;
+      const username = typeof row.username === "string" ? row.username.trim() : "";
+      const label = typeof row.label === "string" ? row.label.trim() : "";
+      if (username.includes("@")) labels.set(row.id, username.toLowerCase());
+      else if (label.length > 0) labels.set(row.id, label);
+      else if (username.length > 0) labels.set(row.id, username);
+    }
+  } catch {
+  } finally {
+    db?.close();
+  }
+  return labels;
+}
+
 async function detectAppleMail(home: string, platform: NodeJS.Platform): Promise<LocalMailClientInfo | null> {
   if (platform !== "darwin") return null;
   const mailRoot = join(home, "Library", "Mail");
@@ -66,15 +100,19 @@ async function detectAppleMail(home: string, platform: NodeJS.Platform): Promise
   try {
     const entries = await readdir(mailRoot, { withFileTypes: true });
     const versionDirs = entries.filter((entry) => entry.isDirectory() && /^V\d+$/u.test(entry.name));
-    const accounts: string[] = [];
+    const rawAccountIds: string[] = [];
     for (const versionDir of versionDirs) {
       const subEntries = await readdir(join(mailRoot, versionDir.name), { withFileTypes: true }).catch(() => []);
       for (const sub of subEntries) {
-        if (sub.isDirectory() && !sub.name.startsWith(".") && sub.name !== "MailData") {
-          accounts.push(sub.name);
+        if (sub.isDirectory() && !sub.name.startsWith(".") && sub.name !== "MailData" && !rawAccountIds.includes(sub.name)) {
+          rawAccountIds.push(sub.name);
         }
       }
     }
+    const labelMap = resolveAppleMailAccountLabels(home, rawAccountIds);
+    const resolved = rawAccountIds.map((id) => labelMap.get(id) ?? id);
+    const nonLocal = resolved.filter((name) => name !== "On My Mac");
+    const accounts = [...new Set(nonLocal.length > 0 ? nonLocal : resolved)].sort();
     return {
       id: "apple-mail",
       name: "Apple Mail",
@@ -182,10 +220,11 @@ function readMailspringConfigAccounts(dbPath: string): string[] {
   const configPath = join(dirname(dbPath), "config.json");
   if (!existsSync(configPath)) return [];
   try {
-    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as { accounts?: unknown };
-    if (!Array.isArray(parsed.accounts)) return [];
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    const star = typeof parsed["*"] === "object" && parsed["*"] !== null ? (parsed["*"] as Record<string, unknown>) : null;
+    const candidates = [parsed.accounts, star?.accounts].filter(Array.isArray).flat();
     const accounts: string[] = [];
-    for (const entry of parsed.accounts) {
+    for (const entry of candidates) {
       if (typeof entry === "object" && entry !== null && "emailAddress" in entry && typeof entry.emailAddress === "string") {
         const email = entry.emailAddress.trim().toLowerCase();
         if (email.length > 0 && !accounts.includes(email)) accounts.push(email);
@@ -204,11 +243,25 @@ function readMailspringAccounts(dbPath: string): { readable: boolean; accounts: 
     const accounts = new Set<string>(readMailspringConfigAccounts(dbPath));
     const hasAccount = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Account'").get();
     if (hasAccount) {
-      const rows = db.prepare("SELECT data FROM Account").all() as Array<{ data?: string }>;
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(Account)").all() as Array<{ name?: string }>)
+          .map((col) => col.name)
+          .filter((name): name is string => typeof name === "string"),
+      );
+      const emailCol = cols.has("email_address") ? "email_address" : "NULL AS email_address";
+      const dataCol = cols.has("data") ? "data" : "NULL AS data";
+      const rows = db.prepare(`SELECT ${emailCol}, ${dataCol} FROM Account`).all() as Array<{
+        email_address?: string | null;
+        data?: string | Buffer | null;
+      }>;
       for (const row of rows) {
-        if (typeof row.data !== "string") continue;
+        if (typeof row.email_address === "string" && row.email_address.trim().length > 0) {
+          accounts.add(row.email_address.trim().toLowerCase());
+        }
+        const rawJson = typeof row.data === "string" ? row.data : Buffer.isBuffer(row.data) ? row.data.toString("utf8") : null;
+        if (!rawJson) continue;
         try {
-          const parsed = JSON.parse(row.data) as { emailAddress?: unknown };
+          const parsed = JSON.parse(rawJson) as { emailAddress?: unknown };
           if (typeof parsed.emailAddress === "string" && parsed.emailAddress.trim().length > 0) {
             accounts.add(parsed.emailAddress.trim().toLowerCase());
           }
