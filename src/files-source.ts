@@ -120,19 +120,33 @@ function appleMailMailboxName(filePath: string): string {
   for (let depth = 0; depth < 12; depth += 1) {
     const current = basename(cursor);
     if (current.toLowerCase().endsWith(".mbox")) {
-      const stripped = current.slice(0, -5);
+      const stripped = current.slice(0, -5).normalize("NFC");
       if (stripped.length > 0) return stripped;
     }
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return basename(dirname(filePath)) || "INBOX";
+  return (basename(dirname(filePath)) || "INBOX").normalize("NFC");
+}
+
+export interface FilesCheckpointBatch {
+  accountId: string;
+  rootKeys: string[];
+  messages: MailMessage[];
+  files: SourceFileSnapshot[];
+}
+
+export interface FilesCollectOptions {
+  checkpoint?: (batch: FilesCheckpointBatch) => Promise<void>;
+  checkpointBatchSize?: number;
 }
 
 export interface FilesReadResult extends SourceReadResult {
   snapshot: FilesSnapshot;
   duplicates: string[];
+  filesRead: number;
+  messagesRead: number;
 }
 
 export interface FilesSourceOptions {
@@ -152,7 +166,7 @@ export class FilesSource implements MailSource {
     this.account = options.account ?? (basename(first, extname(first)) || "files");
   }
 
-  async collect(): Promise<FilesReadResult> {
+  async collect(collectOptions?: FilesCollectOptions): Promise<FilesReadResult> {
     const messages: MailMessage[] = [];
     const failures: SourceReadFailure[] = [];
     const duplicates: string[] = [];
@@ -160,6 +174,21 @@ export class FilesSource implements MailSource {
     const rootKeys: string[] = [];
     const unlisted: UnlistedPath[] = [];
     const seen = new Set<string>();
+    const checkpoint = collectOptions?.checkpoint;
+    const batchSize = Math.max(1, collectOptions?.checkpointBatchSize ?? 200);
+    const pendingMessages: MailMessage[] = [];
+    const pendingFiles: SourceFileSnapshot[] = [];
+    let filesRead = 0;
+    let messagesRead = 0;
+    const flushBatch = async (): Promise<void> => {
+      if (!checkpoint || (pendingMessages.length === 0 && pendingFiles.length === 0)) return;
+      await checkpoint({
+        accountId: this.account,
+        rootKeys: [...rootKeys],
+        messages: pendingMessages.splice(0),
+        files: pendingFiles.splice(0),
+      });
+    };
     for (const input of this.options.paths) {
       const root = await resolveRoot(input);
       const rootKey = makeId(this.account, this.options.mailbox ?? "", root.path);
@@ -179,18 +208,21 @@ export class FilesSource implements MailSource {
           failures: changed ? [] : stored.failures, failedEntries: changed ? [] : stored.failedEntries,
         };
         const knownFailures = new Set(stored?.failedEntries ?? []);
-        files.push(snapshot);
         if (!changed) {
+          files.push(snapshot);
           failures.push(...stored.failures);
           continue;
         }
+        filesRead += 1;
         const mboxPath = basename(file.path) === "mbox" ? dirname(file.path) : file.path;
-        const mailbox = this.options.mailbox
+        const mailbox = (
+          this.options.mailbox
           ?? (file.kind === "emlx"
             ? appleMailMailboxName(file.path)
             : file.kind === "eml"
               ? basename(dirname(file.path))
-              : basename(mboxPath, extname(mboxPath)) || "files");
+              : basename(mboxPath, extname(mboxPath)) || "files")
+        ).normalize("NFC");
         const accept = (entry: ReadEntry): void => {
           if ("error" in entry) {
             if (entry.unreadable) snapshot.status = "unreadable";
@@ -208,15 +240,38 @@ export class FilesSource implements MailSource {
             return;
           }
           seen.add(scoped);
-          messages.push({ ...entry.message, accountId: this.account, mailbox });
+          messagesRead += 1;
+          const record: MailMessage = { ...entry.message, accountId: this.account, mailbox };
+          if (checkpoint) pendingMessages.push(record);
+          else messages.push(record);
         };
         if (file.kind === "eml") await readEml(file, accept, false);
         else if (file.kind === "emlx") await readEml(file, accept, true);
         else await readMbox(file, accept);
+        if (checkpoint) {
+          pendingFiles.push(snapshot);
+          files.push({
+            rootKey: snapshot.rootKey,
+            relPath: snapshot.relPath,
+            size: snapshot.size,
+            mtimeMs: snapshot.mtimeMs,
+            changed: false,
+            status: snapshot.status,
+            messages: [],
+            failures: snapshot.failures,
+            failedEntries: snapshot.failedEntries,
+          });
+          if (pendingMessages.length >= batchSize || pendingFiles.length >= batchSize) {
+            await flushBatch();
+          }
+        } else {
+          files.push(snapshot);
+        }
       }
     }
+    await flushBatch();
     const snapshot = { accountId: this.account, authoritative: this.options.account !== undefined, rootKeys, files, unlisted };
-    return { messages, failures, unchanged: 0, duplicates, snapshot };
+    return { messages, failures, unchanged: 0, duplicates, snapshot, filesRead, messagesRead };
   }
 
   async list(): Promise<MailMessage[]> {

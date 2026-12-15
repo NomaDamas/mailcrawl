@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesSnapshot, GrepHit, GrepOptions, MailMessage, NormalizedMessage, SearchFilters, SearchHit, SourceFileState, SyncOptions, SyncReport } from "./types.js";
+import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesCheckpoint, FilesSnapshot, GrepHit, GrepOptions, LexicalLanguage, MailMessage, NormalizedMessage, SearchFilters, SearchHit, SourceFileState, SyncOptions, SyncReport } from "./types.js";
 import { buildChunks } from "./chunk.js";
 import { normalizeMessage } from "./normalize.js";
 import { scopedId, snippet } from "./util.js";
@@ -30,7 +30,7 @@ export interface SemanticSummary {
 export class Archive {
   readonly db: Database.Database;
   private embedder?: Embedder;
-  private lexical?: LexicalAnalyzers;
+  private lexicalByLanguage = new Map<LexicalLanguage, LexicalAnalyzers>();
   private operationTail: Promise<void> = Promise.resolve();
   private lexicalRebuildRequired: boolean;
   private readonly embedderConfig?: EmbedderConfig;
@@ -56,7 +56,8 @@ export class Archive {
   }
 
   close(): void {
-    void this.lexical?.close();
+    for (const analyzer of this.lexicalByLanguage.values()) void analyzer.close();
+    this.lexicalByLanguage.clear();
     this.db.close();
   }
 
@@ -114,6 +115,18 @@ export class Archive {
     return { status: "healthy", ...detail };
   }
 
+  private async ensureLexical(required: LexicalLanguage[]): Promise<void> {
+    for (const language of required) {
+      if (this.lexicalByLanguage.has(language)) continue;
+      this.lexicalByLanguage.set(language, await createLexicalAnalyzers([language]));
+    }
+  }
+
+  private async tokenizeLexical(language: LexicalLanguage, text: string): Promise<string> {
+    await this.ensureLexical([language]);
+    return this.lexicalByLanguage.get(language)!.tokenize(language, text);
+  }
+
   private async syncUnlocked(messages: MailMessage[], options: SyncOptions = {}): Promise<SyncReport> {
     for (const message of messages) {
       if (typeof message.providerKey !== "string" || !message.providerKey.trim()) throw new Error("message provider identity is required");
@@ -131,17 +144,21 @@ export class Archive {
     validateStoredIdentities(this.db, normalized);
     const excluded = normalized.filter((message) => message.categories.some((category) => excludedCategories.has(category)));
     const included = normalized.filter((message) => !message.categories.some((category) => excludedCategories.has(category)));
-    const existing = this.db.prepare("SELECT provider_key, normalized_hash FROM messages").all() as {
-      provider_key: string; normalized_hash: string;
-    }[];
-    const previous = new Map(existing.map((row) => [row.provider_key, row.normalized_hash]));
+    const previous = new Map<string, string>();
+    if (included.length > 0) {
+      const lookupHash = this.db.prepare("SELECT normalized_hash FROM messages WHERE provider_key = ?");
+      for (const message of included) {
+        const row = lookupHash.get(message.providerKey) as { normalized_hash: string } | undefined;
+        if (row) previous.set(message.providerKey, row.normalized_hash);
+      }
+    }
     let added = 0;
     let updated = 0;
     let unchanged = 0;
     const touched = options.touchedThreadIds ?? new Set<string>();
     const rebuildLexical = this.lexicalRebuildRequired;
     const required = [...new Set(included.flatMap((message) => languagesForText(`${message.subject} ${message.text}`)))];
-    if (required.length) this.lexical = await createLexicalAnalyzers(required);
+    await this.ensureLexical(required);
     const analyzedChunks = new Map<string, Map<string, string>>();
     for (const message of included) {
       const oldHash = previous.get(message.providerKey);
@@ -150,7 +167,7 @@ export class Archive {
         const tokens = new Map<string, string>();
         for (const language of lexicalFields()) {
           tokens.set(language, languagesForText(chunk.text).includes(language)
-            ? await this.lexical!.tokenize(language, chunk.text)
+            ? await this.tokenizeLexical(language, chunk.text)
             : "");
         }
         analyzedChunks.set(chunk.chunkId, tokens);
@@ -179,7 +196,9 @@ export class Archive {
       ON CONFLICT(id) DO UPDATE SET version=excluded.version, rebuilt_at=excluded.rebuilt_at`).run(LEXICAL_ANALYZER_VERSION);
     this.lexicalRebuildRequired = false;
     for (const message of excluded) this.removeMessage(message.providerKey);
-    const deleted = options.files ? this.reconcileFiles(options.files, policy) : 0;
+    let deleted = 0;
+    if (options.filesCheckpoint) deleted += this.checkpointFiles(options.filesCheckpoint, policy);
+    if (options.files) deleted += this.reconcileFiles(options.files, policy);
     const chunks = Number((this.db.prepare("SELECT COUNT(*) AS count FROM chunks").get() as { count: number }).count);
     const backlog = Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count);
     return {
@@ -189,6 +208,55 @@ export class Archive {
       excluded: excluded.length,
       excludedByReason: countExcluded(excluded, excludedCategories),
     };
+  }
+
+  private checkpointFiles(checkpoint: FilesCheckpoint, policy: string): number {
+    const commit = this.db.transaction(() => {
+      const released = new Set<string>();
+      const linksOf = this.db.prepare("SELECT provider_key FROM source_file_messages WHERE root_key = ? AND rel_path = ?");
+      const dropLinks = this.db.prepare("DELETE FROM source_file_messages WHERE root_key = ? AND rel_path = ?");
+      const dropState = this.db.prepare("DELETE FROM source_files WHERE root_key = ? AND rel_path = ?");
+      const addLink = this.db.prepare("INSERT OR IGNORE INTO source_file_messages(root_key, rel_path, provider_key) VALUES (?, ?, ?)");
+      const storedFailedEntries = this.db.prepare("SELECT failed_entries FROM source_files WHERE root_key = ? AND rel_path = ?");
+      const release = (rootKey: string, relPath: string): void => {
+        for (const row of linksOf.all(rootKey, relPath) as { provider_key: string }[]) released.add(row.provider_key);
+        dropLinks.run(rootKey, relPath);
+      };
+      const registerRoot = this.db.prepare("INSERT INTO source_roots(root_key, account_id) VALUES (?, ?) ON CONFLICT(root_key) DO UPDATE SET account_id=excluded.account_id");
+      for (const rootKey of checkpoint.rootKeys) registerRoot.run(rootKey, checkpoint.accountId);
+      const saveState = this.db.prepare(`INSERT INTO source_files(root_key, rel_path, account_id, size, mtime_ms, policy, failures, failed_entries)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(root_key, rel_path) DO UPDATE SET account_id=excluded.account_id, size=excluded.size,
+          mtime_ms=excluded.mtime_ms, policy=excluded.policy, failures=excluded.failures, failed_entries=excluded.failed_entries`);
+      for (const file of checkpoint.files) {
+        if (!file.changed) continue;
+        const current = file.messages.map((message) => scopedId(checkpoint.accountId, message.mailbox, message.providerKey));
+        let failedEntries = file.failedEntries;
+        if (file.status === "complete") release(file.rootKey, file.relPath);
+        else if (file.status === "partial") {
+          const reread = new Set(current);
+          const missing = (linksOf.all(file.rootKey, file.relPath) as { provider_key: string }[]).some((row) => !reread.has(row.provider_key));
+          if (!missing) release(file.rootKey, file.relPath);
+          else {
+            const stored = storedFailedEntries.get(file.rootKey, file.relPath) as { failed_entries: string } | undefined;
+            failedEntries = stored ? JSON.parse(stored.failed_entries) as string[] : [];
+          }
+        }
+        for (const providerKey of current) addLink.run(file.rootKey, file.relPath, providerKey);
+        if (file.status === "unreadable") dropState.run(file.rootKey, file.relPath);
+        else saveState.run(file.rootKey, file.relPath, checkpoint.accountId, file.size, file.mtimeMs, policy, JSON.stringify(file.failures), JSON.stringify(failedEntries));
+      }
+      const stillLinked = this.db.prepare("SELECT 1 FROM source_file_messages WHERE provider_key = ? LIMIT 1");
+      const indexed = this.db.prepare("SELECT 1 FROM messages WHERE provider_key = ?");
+      let deleted = 0;
+      for (const providerKey of released) {
+        if (stillLinked.get(providerKey)) continue;
+        if (indexed.get(providerKey)) deleted++;
+        this.removeMessage(providerKey);
+      }
+      return deleted;
+    });
+    return commit();
   }
 
   private reconcileFiles(snapshot: FilesSnapshot, policy: string): number {
@@ -275,10 +343,10 @@ export class Archive {
       throw new Error("lexical indexes are stale; run sync before multilingual search");
     }
     const languages = languagesForText(query);
-    if (languages.length) this.lexical ??= await createLexicalAnalyzers(languages);
+    await this.ensureLexical(languages);
     const lists = [this.searchLexicalTable("chunks_fts", query, filters, limit * 2)];
     for (const language of languagesForText(query)) {
-      lists.push(this.searchLexicalTable(`chunks_fts_${language}`, await this.lexical!.tokenize(language, query), filters, limit * 2));
+      lists.push(this.searchLexicalTable(`chunks_fts_${language}`, await this.tokenizeLexical(language, query), filters, limit * 2));
     }
     const merged = new Map<string, { hit: SearchHit; score: number }>();
     const k = 60;
