@@ -37,11 +37,44 @@ function mailKind(path: string): "eml" | "emlx" | "mbox" | undefined {
   return basename(path) === "mbox" && extname(dirname(path)).toLowerCase() === ".mbox" ? "mbox" : undefined;
 }
 
+const IGNORED_THUNDERBIRD_EXTENSIONS = new Set([
+  ".msf",
+  ".dat",
+  ".json",
+  ".html",
+  ".htm",
+  ".sqlite",
+  ".db",
+  ".wal",
+  ".shm",
+  ".plist",
+  ".xml",
+  ".log",
+  ".txt",
+  ".ini",
+  ".rdf",
+  ".sbd",
+  ".wdseml",
+  ".mozmsgs",
+  ".tmp",
+  ".bak",
+  ".css",
+  ".js",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".pdf",
+  ".zip",
+  ".gz",
+]);
+
 async function isExtensionlessMboxFile(path: string, size: number): Promise<boolean> {
   if (size <= 0) return false;
   const name = basename(path);
   if (name.startsWith(".") || IGNORED_EXTENSIONLESS_NAMES.has(name.toLowerCase())) return false;
-  if (extname(name) !== "") return false;
+  const ext = extname(name).toLowerCase();
+  if (ext !== "" && IGNORED_THUNDERBIRD_EXTENSIONS.has(ext)) return false;
   let handle;
   try {
     handle = await open(path, "r");
