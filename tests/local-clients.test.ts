@@ -113,6 +113,20 @@ describe("Thunderbird extensionless mbox support", () => {
     writeFileSync(join(imapDir, "INBOX"), mbox);
     writeFileSync(join(imapDir, "INBOX.msf"), "// <!-- <mdb:mork:z v=\"1.4\"/> -->\n");
     writeFileSync(join(imapDir, "msgFilterRules.dat"), "version=\"9\"\n");
+    writeFileSync(
+      join(imapDir, "Releases.2026"),
+      [
+        "From - Tue Dec 02 12:00:00 2026",
+        "From: release@vendor.com",
+        "To: jeffrey@example.com",
+        "Subject: Release 2026 Notes",
+        "Message-ID: <tb-2@vendor.com>",
+        "Date: Tue, 02 Dec 2026 12:00:00 +0000",
+        "",
+        "Dotted Thunderbird folder works too.",
+        "",
+      ].join("\r\n"),
+    );
 
     const source = new FilesSource({
       paths: [join(workDir, "Library", "Thunderbird", "Profiles")],
@@ -121,10 +135,12 @@ describe("Thunderbird extensionless mbox support", () => {
     });
     const result = await source.collect();
     expect(result.failures).toEqual([]);
-    expect(result.messages).toHaveLength(1);
-    expect(result.messages[0].subject).toBe("Thunderbird Contract Draft");
-    expect(result.messages[0].mailbox).toBe("INBOX");
-    expect(result.messages[0].text).toContain("revised contract draft");
+    expect(result.messages).toHaveLength(2);
+    const inbox = result.messages.find((m) => m.subject === "Thunderbird Contract Draft");
+    expect(inbox?.mailbox).toBe("INBOX");
+    expect(inbox?.text).toContain("revised contract draft");
+    const dotted = result.messages.find((m) => m.subject === "Release 2026 Notes");
+    expect(dotted?.text).toContain("Dotted Thunderbird folder works too.");
   });
 });
 
@@ -142,6 +158,83 @@ describe("Mailspring SQLite support", () => {
     expect(result.messages[0].to).toEqual(["alice@example.com"]);
     expect(result.messages[0].text).toContain("finalize the Q4 roadmap");
     expect(result.messages[0].text).not.toContain("<div>");
+  });
+
+  it("matches real Mailspring-Sync edgehill.db schema without snippet column, using Folder map and config.json accounts", async () => {
+    const msDir = join(workDir, "Library", "Application Support", "Mailspring");
+    const dbPath = join(msDir, "edgehill.db");
+    mkdirSync(msDir, { recursive: true });
+    writeFileSync(join(msDir, "config.json"), JSON.stringify({ accounts: [{ emailAddress: "RealUser@Example.com" }] }));
+
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE Folder (id TEXT PRIMARY KEY, data TEXT, accountId TEXT, version INTEGER, path TEXT, role TEXT);
+        CREATE TABLE Message (id TEXT PRIMARY KEY, data TEXT, accountId TEXT, version INTEGER, headerMessageId TEXT, subject TEXT, gMsgId TEXT, date INTEGER, draft INTEGER, unread INTEGER, starred INTEGER, threadId TEXT);
+        CREATE TABLE MessageBody (id TEXT PRIMARY KEY, value TEXT, fetchedAt TEXT);
+      `);
+      db.prepare("INSERT INTO Folder VALUES (?, ?, ?, ?, ?, ?)").run(
+        "fld-inbox",
+        JSON.stringify({ path: "INBOX", role: "inbox" }),
+        "acc-1",
+        1,
+        "INBOX",
+        "inbox",
+      );
+      db.prepare("INSERT INTO Message VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "msg-real-1",
+        JSON.stringify({
+          id: "msg-real-1",
+          hMsgId: "<real-ms-1@example.com>",
+          rthMsgId: "<parent-ms-0@example.com>",
+          subject: "Real Mailspring Schema Test",
+          snippet: "Fallback snippet from JSON data",
+          from: [{ email: "sender@example.com" }],
+          to: [{ email: "realuser@example.com" }],
+          cc: [],
+          folders: { "fld-inbox": 1 },
+          labels: [],
+          date: 1796209200,
+        }),
+        "acc-1",
+        2,
+        "<real-ms-1@example.com>",
+        "Real Mailspring Schema Test",
+        "0",
+        1796209200,
+        0,
+        1,
+        0,
+        "thr-real-1",
+      );
+      db.prepare("INSERT INTO MessageBody VALUES (?, ?, ?)").run(
+        "msg-real-1",
+        "<p>Verified against <strong>Mailspring-Sync</strong> schema.</p>",
+        "2026-12-15 00:00:00",
+      );
+    } finally {
+      db.close();
+    }
+
+    const detected = await detectLocalMailClients({ home: workDir, platform: "darwin", env: {} });
+    const ms = detected.clients.find((c) => c.id === "mailspring");
+    expect(ms?.detected).toBe(true);
+    expect(ms?.readable).toBe(true);
+    expect(ms?.accounts).toEqual(["realuser@example.com"]);
+
+    const source = new MailspringSource({ dbPath, account: "mailspring" });
+    const result = await source.collect();
+    expect(result.failures).toEqual([]);
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0]).toMatchObject({
+      subject: "Real Mailspring Schema Test",
+      mailbox: "INBOX",
+      messageId: "<real-ms-1@example.com>",
+      inReplyTo: "<parent-ms-0@example.com>",
+      from: "sender@example.com",
+      to: ["realuser@example.com"],
+    });
+    expect(result.messages[0].text).toContain("Verified against Mailspring-Sync schema.");
   });
 });
 

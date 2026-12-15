@@ -1,9 +1,9 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { MailSource } from "./source.js";
 import type { MailMessage, SourceReadFailure, SourceReadResult } from "./types.js";
 import { MAX_BODY_CHARS } from "./files-source.js";
@@ -178,25 +178,45 @@ function mailspringDbPath(home: string, platform: NodeJS.Platform, env: NodeJS.P
   return join(home, ".config", "Mailspring", "edgehill.db");
 }
 
+function readMailspringConfigAccounts(dbPath: string): string[] {
+  const configPath = join(dirname(dbPath), "config.json");
+  if (!existsSync(configPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as { accounts?: unknown };
+    if (!Array.isArray(parsed.accounts)) return [];
+    const accounts: string[] = [];
+    for (const entry of parsed.accounts) {
+      if (typeof entry === "object" && entry !== null && "emailAddress" in entry && typeof entry.emailAddress === "string") {
+        const email = entry.emailAddress.trim().toLowerCase();
+        if (email.length > 0 && !accounts.includes(email)) accounts.push(email);
+      }
+    }
+    return accounts;
+  } catch {
+    return [];
+  }
+}
+
 function readMailspringAccounts(dbPath: string): { readable: boolean; accounts: string[] } {
   let db: Database.Database | undefined;
   try {
     db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const accounts = new Set<string>(readMailspringConfigAccounts(dbPath));
     const hasAccount = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Account'").get();
-    if (!hasAccount) return { readable: true, accounts: [] };
-    const rows = db.prepare("SELECT data FROM Account").all() as Array<{ data?: string }>;
-    const accounts: string[] = [];
-    for (const row of rows) {
-      if (typeof row.data !== "string") continue;
-      try {
-        const parsed = JSON.parse(row.data) as { emailAddress?: unknown };
-        if (typeof parsed.emailAddress === "string" && parsed.emailAddress.trim().length > 0) {
-          accounts.push(parsed.emailAddress.trim().toLowerCase());
+    if (hasAccount) {
+      const rows = db.prepare("SELECT data FROM Account").all() as Array<{ data?: string }>;
+      for (const row of rows) {
+        if (typeof row.data !== "string") continue;
+        try {
+          const parsed = JSON.parse(row.data) as { emailAddress?: unknown };
+          if (typeof parsed.emailAddress === "string" && parsed.emailAddress.trim().length > 0) {
+            accounts.add(parsed.emailAddress.trim().toLowerCase());
+          }
+        } catch {
         }
-      } catch {
       }
     }
-    return { readable: true, accounts };
+    return { readable: true, accounts: [...accounts] };
   } catch {
     return { readable: false, accounts: [] };
   } finally {
@@ -256,6 +276,7 @@ function stripHtml(value: string): string {
     .replace(/&gt;/giu, ">")
     .replace(/&quot;/giu, '"')
     .replace(/&#39;/giu, "'")
+    .replace(/[ \t]{2,}/gu, " ")
     .replace(/[ \t]+\n/gu, "\n")
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
@@ -287,10 +308,63 @@ export class MailspringSource implements MailSource {
       db = new Database(this.options.dbPath, { readonly: true, fileMustExist: true });
       const hasMessage = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Message'").get();
       if (!hasMessage) return { messages, failures, unchanged: 0 };
+      const messageCols = new Set(
+        (db.prepare("PRAGMA table_info(Message)").all() as Array<{ name?: string }>)
+          .map((col) => col.name)
+          .filter((name): name is string => typeof name === "string"),
+      );
+      const colExpr = (name: string): string => (messageCols.has(name) ? `m.${name}` : `NULL AS ${name}`);
       const hasBody = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'MessageBody'").get() !== undefined;
+      const folderNames = new Map<string, string>();
+      const hasFolder = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Folder'").get() !== undefined;
+      if (hasFolder) {
+        const folderCols = new Set(
+          (db.prepare("PRAGMA table_info(Folder)").all() as Array<{ name?: string }>)
+            .map((col) => col.name)
+            .filter((name): name is string => typeof name === "string"),
+        );
+        const pathCol = folderCols.has("path") ? "path" : "NULL AS path";
+        const roleCol = folderCols.has("role") ? "role" : "NULL AS role";
+        const dataCol = folderCols.has("data") ? "data" : "NULL AS data";
+        const folderRows = db.prepare(`SELECT id, ${pathCol}, ${roleCol}, ${dataCol} FROM Folder`).all() as Array<{
+          id?: string;
+          path?: string | null;
+          role?: string | null;
+          data?: string | null;
+        }>;
+        for (const folder of folderRows) {
+          if (typeof folder.id !== "string") continue;
+          let resolved = typeof folder.path === "string" && folder.path.trim() ? folder.path.trim() : "";
+          if (!resolved && typeof folder.data === "string") {
+            try {
+              const parsedFolder = JSON.parse(folder.data) as { path?: unknown; displayName?: unknown; name?: unknown; role?: unknown };
+              for (const candidate of [parsedFolder.path, parsedFolder.displayName, parsedFolder.name, parsedFolder.role]) {
+                if (typeof candidate === "string" && candidate.trim()) {
+                  resolved = candidate.trim();
+                  break;
+                }
+              }
+            } catch {
+            }
+          }
+          if (!resolved && typeof folder.role === "string" && folder.role.trim()) resolved = folder.role.trim();
+          if (resolved) folderNames.set(folder.id, resolved);
+        }
+      }
+      const selectCols = [
+        "m.id",
+        colExpr("accountId"),
+        colExpr("threadId"),
+        colExpr("headerMessageId"),
+        colExpr("date"),
+        colExpr("subject"),
+        colExpr("snippet"),
+        colExpr("data"),
+        hasBody ? "b.value AS body" : "NULL AS body",
+      ].join(", ");
       const query = hasBody
-        ? "SELECT m.id, m.accountId, m.threadId, m.headerMessageId, m.date, m.subject, m.snippet, m.data, b.value AS body FROM Message m LEFT JOIN MessageBody b ON b.id = m.id"
-        : "SELECT id, accountId, threadId, headerMessageId, date, subject, snippet, data, NULL AS body FROM Message";
+        ? `SELECT ${selectCols} FROM Message m LEFT JOIN MessageBody b ON b.id = m.id`
+        : `SELECT ${selectCols} FROM Message m`;
       const rows = db.prepare(query).all() as Array<{
         id: string;
         accountId?: string | null;
@@ -309,8 +383,19 @@ export class MailspringSource implements MailSource {
           const toList = parseParticipantEmails(parsedData.to);
           const ccList = parseParticipantEmails(parsedData.cc);
           const folderObj = typeof parsedData.folder === "object" && parsedData.folder !== null ? (parsedData.folder as Record<string, unknown>) : null;
+          let mappedFolder: string | undefined;
+          if (typeof parsedData.folders === "object" && parsedData.folders !== null && !Array.isArray(parsedData.folders)) {
+            for (const folderId of Object.keys(parsedData.folders as Record<string, unknown>)) {
+              const candidate = folderNames.get(folderId);
+              if (candidate) {
+                mappedFolder = candidate;
+                break;
+              }
+            }
+          }
           const folderName =
             this.options.mailbox ??
+            mappedFolder ??
             (typeof folderObj?.displayName === "string" && folderObj.displayName.trim()
               ? folderObj.displayName.trim()
               : typeof folderObj?.name === "string" && folderObj.name.trim()
@@ -321,17 +406,50 @@ export class MailspringSource implements MailSource {
                 .map((item) => (typeof item === "object" && item !== null && "displayName" in item && typeof item.displayName === "string" ? item.displayName : ""))
                 .filter(Boolean)
             : [];
-          const bodyRaw = typeof row.body === "string" && row.body.trim().length > 0 ? stripHtml(row.body) : row.snippet ?? "";
-          const headerId = typeof row.headerMessageId === "string" && row.headerMessageId.trim().length > 0 ? row.headerMessageId.trim() : undefined;
-          const dateMs = typeof row.date === "number" && Number.isFinite(row.date) ? (row.date > 1e12 ? row.date : row.date * 1000) : 0;
-          const providerKey = headerId ? `message-id:${headerId}` : `mailspring:${row.id}`;
+          const snippetText =
+            typeof row.snippet === "string" && row.snippet.trim().length > 0
+              ? row.snippet
+              : typeof parsedData.snippet === "string"
+                ? parsedData.snippet
+                : "";
+          const bodyRaw = typeof row.body === "string" && row.body.trim().length > 0 ? stripHtml(row.body) : snippetText;
+          const rawHeaderId =
+            typeof row.headerMessageId === "string" && row.headerMessageId.trim().length > 0
+              ? row.headerMessageId.trim()
+              : typeof parsedData.hMsgId === "string" && parsedData.hMsgId.trim().length > 0
+                ? parsedData.hMsgId.trim()
+                : typeof parsedData.headerMessageId === "string" && parsedData.headerMessageId.trim().length > 0
+                  ? parsedData.headerMessageId.trim()
+                  : undefined;
+          const rawDate =
+            typeof row.date === "number" && Number.isFinite(row.date)
+              ? row.date
+              : typeof parsedData.date === "number" && Number.isFinite(parsedData.date)
+                ? parsedData.date
+                : 0;
+          const dateMs = rawDate > 1e12 ? rawDate : rawDate * 1000;
+          const subject =
+            typeof row.subject === "string" && row.subject.length > 0
+              ? row.subject
+              : typeof parsedData.subject === "string"
+                ? parsedData.subject
+                : "";
+          const inReplyTo =
+            typeof parsedData.rthMsgId === "string" && parsedData.rthMsgId.trim().length > 0
+              ? parsedData.rthMsgId.trim()
+              : typeof parsedData.replyToHeaderMessageId === "string" && parsedData.replyToHeaderMessageId.trim().length > 0
+                ? parsedData.replyToHeaderMessageId.trim()
+                : typeof parsedData.replyToMessageId === "string" && parsedData.replyToMessageId.trim().length > 0
+                  ? parsedData.replyToMessageId.trim()
+                  : undefined;
+          const providerKey = rawHeaderId ? `message-id:${rawHeaderId}` : `mailspring:${row.id}`;
           messages.push({
             accountId: this.account,
             mailbox: folderName,
             providerKey,
-            messageId: headerId,
-            inReplyTo: typeof parsedData.replyToMessageId === "string" ? parsedData.replyToMessageId : undefined,
-            subject: row.subject ?? "",
+            messageId: rawHeaderId,
+            inReplyTo,
+            subject,
             from: fromList[0] ?? "",
             to: toList,
             cc: ccList,
@@ -339,7 +457,7 @@ export class MailspringSource implements MailSource {
             text: bodyRaw.slice(0, MAX_BODY_CHARS),
             attachments: [],
             labels,
-            sourceHash: createHash("sha256").update(`${providerKey}\0${row.date ?? 0}\0${row.subject ?? ""}\0${bodyRaw.length}`).digest("hex"),
+            sourceHash: createHash("sha256").update(`${providerKey}\0${rawDate}\0${subject}\0${bodyRaw.length}`).digest("hex"),
           });
         } catch (error) {
           failures.push({
