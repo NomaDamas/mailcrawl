@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import type { FilesSnapshot, MailMessage, SourceFileSnapshot, SourceFileState, SourceReadFailure, SourceReadResult, UnlistedPath } from "./types.js";
@@ -12,12 +12,89 @@ export const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 
 export const MAX_BODY_CHARS = 1_000_000;
 
-const MAIL_KIND_BY_EXTENSION: Record<string, "eml" | "mbox"> = { ".eml": "eml", ".mbox": "mbox", ".mbx": "mbox" };
+const MAIL_KIND_BY_EXTENSION: Record<string, "eml" | "emlx" | "mbox"> = {
+  ".eml": "eml",
+  ".emlx": "emlx",
+  ".mbox": "mbox",
+  ".mbx": "mbox",
+};
 
-function mailKind(path: string): "eml" | "mbox" | undefined {
+const IGNORED_EXTENSIONLESS_NAMES = new Set([
+  "msgfilterrules.dat",
+  "popstate.dat",
+  "filterlog.html",
+  "folderCache.json",
+  "panacea.dat",
+  "virtualFolders.dat",
+  "mailViews.dat",
+]);
+
+function mailKind(path: string): "eml" | "emlx" | "mbox" | undefined {
+  const lowerName = basename(path).toLowerCase();
+  if (lowerName.endsWith(".partial.emlx")) return "emlx";
   const extension = extname(path).toLowerCase();
   if (Object.hasOwn(MAIL_KIND_BY_EXTENSION, extension)) return MAIL_KIND_BY_EXTENSION[extension];
   return basename(path) === "mbox" && extname(dirname(path)).toLowerCase() === ".mbox" ? "mbox" : undefined;
+}
+
+async function isExtensionlessMboxFile(path: string, size: number): Promise<boolean> {
+  if (size <= 0) return false;
+  const name = basename(path);
+  if (name.startsWith(".") || IGNORED_EXTENSIONLESS_NAMES.has(name.toLowerCase())) return false;
+  if (extname(name) !== "") return false;
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const sample = Buffer.alloc(Math.min(256, size));
+    const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
+    let view = sample.subarray(0, bytesRead);
+    if (view.subarray(0, 3).equals(UTF8_BOM)) view = view.subarray(3);
+    let offset = 0;
+    while (offset < view.length && (view[offset] === CR || view[offset] === LF || view[offset] === 0x20 || view[offset] === 0x09)) {
+      offset += 1;
+    }
+    return view.subarray(offset, offset + 5).equals(FROM_PREFIX);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export function extractEmlxRaw(raw: Buffer): Buffer {
+  const newline = raw.indexOf(LF);
+  if (newline !== -1) {
+    const firstLine = raw.subarray(0, newline).toString("ascii").trim();
+    if (/^\d+$/u.test(firstLine)) {
+      const byteLength = Number(firstLine);
+      const bodyStart = newline + 1;
+      if (byteLength > 0 && bodyStart + byteLength <= raw.length) {
+        return raw.subarray(bodyStart, bodyStart + byteLength);
+      }
+      if (bodyStart < raw.length) {
+        const rest = raw.subarray(bodyStart);
+        const xmlIndex = rest.indexOf(XML_DECL);
+        return xmlIndex > 0 ? rest.subarray(0, xmlIndex) : rest;
+      }
+    }
+  }
+  const xmlIndex = raw.indexOf(XML_DECL);
+  return xmlIndex > 0 ? raw.subarray(0, xmlIndex) : raw;
+}
+
+function appleMailMailboxName(filePath: string): string {
+  let cursor = dirname(filePath);
+  for (let depth = 0; depth < 12; depth += 1) {
+    const current = basename(cursor);
+    if (current.toLowerCase().endsWith(".mbox")) {
+      const stripped = current.slice(0, -5);
+      if (stripped.length > 0) return stripped;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return basename(dirname(filePath)) || "INBOX";
 }
 
 export interface FilesReadResult extends SourceReadResult {
@@ -29,6 +106,7 @@ export interface FilesSourceOptions {
   paths: string[];
   account?: string;
   mailbox?: string;
+  includeExtensionlessMbox?: boolean;
   previous?: (rootKey: string) => Map<string, SourceFileState>;
 }
 
@@ -54,7 +132,7 @@ export class FilesSource implements MailSource {
       const rootKey = makeId(this.account, this.options.mailbox ?? "", root.path);
       rootKeys.push(rootKey);
       const previous = this.options.previous?.(rootKey) ?? new Map<string, SourceFileState>();
-      const listing = await listMailFiles(root);
+      const listing = await listMailFiles(root, this.options.includeExtensionlessMbox === true);
       for (const failure of listing.failures) {
         unlisted.push({ rootKey, relPath: failure.relPath });
         failures.push({ providerKey: failure.label, attempts: 1, error: failure.error });
@@ -75,7 +153,11 @@ export class FilesSource implements MailSource {
         }
         const mboxPath = basename(file.path) === "mbox" ? dirname(file.path) : file.path;
         const mailbox = this.options.mailbox
-          ?? (file.kind === "eml" ? basename(dirname(file.path)) : basename(mboxPath, extname(mboxPath)) || "files");
+          ?? (file.kind === "emlx"
+            ? appleMailMailboxName(file.path)
+            : file.kind === "eml"
+              ? basename(dirname(file.path))
+              : basename(mboxPath, extname(mboxPath)) || "files");
         const accept = (entry: ReadEntry): void => {
           if ("error" in entry) {
             if (entry.unreadable) snapshot.status = "unreadable";
@@ -95,7 +177,8 @@ export class FilesSource implements MailSource {
           seen.add(scoped);
           messages.push({ ...entry.message, accountId: this.account, mailbox });
         };
-        if (file.kind === "eml") await readEml(file, accept);
+        if (file.kind === "eml") await readEml(file, accept, false);
+        else if (file.kind === "emlx") await readEml(file, accept, true);
         else await readMbox(file, accept);
       }
     }
@@ -114,7 +197,7 @@ interface MailFile {
   path: string;
   relPath: string;
   label: string;
-  kind: "eml" | "mbox";
+  kind: "eml" | "emlx" | "mbox";
   size: number;
   mtimeMs: number;
 }
@@ -138,7 +221,10 @@ interface ListingFailure {
   error: string;
 }
 
-async function listMailFiles(root: { path: string; name: string; isFile: boolean }): Promise<{ files: MailFile[]; failures: ListingFailure[] }> {
+async function listMailFiles(
+  root: { path: string; name: string; isFile: boolean },
+  includeExtensionlessMbox = false,
+): Promise<{ files: MailFile[]; failures: ListingFailure[] }> {
   const failures: ListingFailure[] = [];
   const relOf = (path: string): string => root.isFile ? basename(path) : relative(root.path, path).split(sep).join("/");
   const labelOf = (relPath: string): string => root.isFile ? relPath : relPath ? `${root.name}/${relPath}` : root.name;
@@ -149,14 +235,25 @@ async function listMailFiles(root: { path: string; name: string; isFile: boolean
   const paths = root.isFile ? [root.path] : await walk(root.path, (path, error) => fail(path, "directory", error));
   const files: MailFile[] = [];
   for (const path of paths) {
-    const kind = mailKind(path);
-    if (!kind) continue;
+    let kind = mailKind(path);
     let info;
-    try {
-      info = await stat(path);
-    } catch (error) {
-      fail(path, "file", error);
-      continue;
+    if (!kind) {
+      if (!includeExtensionlessMbox) continue;
+      try {
+        info = await stat(path);
+      } catch (error) {
+        fail(path, "file", error);
+        continue;
+      }
+      if (!(await isExtensionlessMboxFile(path, info.size))) continue;
+      kind = "mbox";
+    } else {
+      try {
+        info = await stat(path);
+      } catch (error) {
+        fail(path, "file", error);
+        continue;
+      }
     }
     const relPath = relOf(path);
     files.push({ path, relPath, label: labelOf(relPath), kind, size: info.size, mtimeMs: info.mtimeMs });
@@ -182,7 +279,7 @@ async function walk(directory: string, onError: (path: string, error: unknown) =
   return output;
 }
 
-async function readEml(file: MailFile, accept: (entry: ReadEntry) => void): Promise<void> {
+async function readEml(file: MailFile, accept: (entry: ReadEntry) => void, isEmlx: boolean): Promise<void> {
   if (file.size > MAX_MESSAGE_BYTES) {
     accept({ label: file.label, error: `message exceeds ${MAX_MESSAGE_BYTES} bytes` });
     return;
@@ -194,7 +291,7 @@ async function readEml(file: MailFile, accept: (entry: ReadEntry) => void): Prom
     accept({ label: file.label, error: `file cannot be read (${errorCode(error)})`, unreadable: true });
     return;
   }
-  accept(await parseEntry(file.label, raw));
+  accept(await parseEntry(file.label, isEmlx ? extractEmlxRaw(raw) : raw));
 }
 
 async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Promise<void> {
@@ -351,3 +448,4 @@ const FROM_PREFIX = Buffer.from("From ");
 const LF_LF = Buffer.from("\n\n");
 const CRLF_CRLF = Buffer.from("\r\n\r\n");
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const XML_DECL = Buffer.from("<?xml");
