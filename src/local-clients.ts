@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -149,11 +149,24 @@ async function detectAppleMail(home: string, platform: NodeJS.Platform): Promise
   }
 }
 
+function windowsStoreThunderbirdRoots(home: string, env: NodeJS.ProcessEnv): string[] {
+  const localAppData = env.LOCALAPPDATA ?? join(home, "AppData", "Local");
+  const packagesDir = join(localAppData, "Packages");
+  if (!existsSync(packagesDir)) return [];
+  try {
+    return readdirSync(packagesDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("MozillaThunderbird."))
+      .map((entry) => join(packagesDir, entry.name, "LocalCache", "Roaming", "Thunderbird", "Profiles"));
+  } catch {
+    return [];
+  }
+}
+
 function thunderbirdRoots(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): readonly string[] {
   if (platform === "darwin") return [join(home, "Library", "Thunderbird", "Profiles")];
   if (platform === "win32") {
     const appData = env.APPDATA ?? join(home, "AppData", "Roaming");
-    return [join(appData, "Thunderbird", "Profiles")];
+    return [join(appData, "Thunderbird", "Profiles"), ...windowsStoreThunderbirdRoots(home, env)];
   }
   return [
     join(home, ".thunderbird"),
@@ -211,7 +224,11 @@ function mailspringDbPath(home: string, platform: NodeJS.Platform, env: NodeJS.P
   if (platform === "darwin") return join(home, "Library", "Application Support", "Mailspring", "edgehill.db");
   if (platform === "win32") {
     const appData = env.APPDATA ?? join(home, "AppData", "Roaming");
-    return join(appData, "Mailspring", "edgehill.db");
+    const roamingPath = join(appData, "Mailspring", "edgehill.db");
+    if (existsSync(roamingPath)) return roamingPath;
+    const localAppData = env.LOCALAPPDATA ?? join(home, "AppData", "Local");
+    const localPath = join(localAppData, "Mailspring", "edgehill.db");
+    return existsSync(localPath) ? localPath : roamingPath;
   }
   return join(home, ".config", "Mailspring", "edgehill.db");
 }
@@ -239,7 +256,7 @@ function readMailspringConfigAccounts(dbPath: string): string[] {
 function readMailspringAccounts(dbPath: string): { readable: boolean; accounts: string[] } {
   let db: Database.Database | undefined;
   try {
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 5000 });
     const accounts = new Set<string>(readMailspringConfigAccounts(dbPath));
     const hasAccount = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Account'").get();
     if (hasAccount) {
@@ -358,7 +375,7 @@ export class MailspringSource implements MailSource {
     const failures: SourceReadFailure[] = [];
     let db: Database.Database | undefined;
     try {
-      db = new Database(this.options.dbPath, { readonly: true, fileMustExist: true });
+      db = new Database(this.options.dbPath, { readonly: true, fileMustExist: true, timeout: 5000 });
       const hasMessage = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Message'").get();
       if (!hasMessage) return { messages, failures, unchanged: 0 };
       const messageCols = new Set(
