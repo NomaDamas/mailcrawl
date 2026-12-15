@@ -401,4 +401,58 @@ describe("CLI clients and local client sync", () => {
     expect(syncReport.added).toBe(1);
     expect(syncReport.account).toBe("thunderbird");
   });
+
+  it("detects and syncs Windows Thunderbird (standard + Microsoft Store MSIX) and Mailspring without Apple Mail", async () => {
+    const appData = join(workDir, "AppData", "Roaming");
+    const localAppData = join(workDir, "AppData", "Local");
+    const stdTb = join(appData, "Thunderbird", "Profiles", "win.default-release", "ImapMail", "imap.gmail.com");
+    const msixTb = join(
+      localAppData,
+      "Packages",
+      "MozillaThunderbird.Thunderbird_12345",
+      "LocalCache",
+      "Roaming",
+      "Thunderbird",
+      "Profiles",
+      "store.default",
+      "Mail",
+      "Local Folders",
+    );
+    mkdirSync(stdTb, { recursive: true });
+    mkdirSync(msixTb, { recursive: true });
+    writeFileSync(
+      join(stdTb, "INBOX"),
+      "From - Wed Dec 03 09:00:00 2026\r\nFrom: win@example.com\r\nTo: me@example.com\r\nSubject: Windows Standard TB\r\nMessage-ID: <win-tb-1@example.com>\r\nDate: Wed, 03 Dec 2026 09:00:00 +0000\r\n\r\nWIN-TB-STD-2026\r\n",
+    );
+    writeFileSync(
+      join(msixTb, "Archive"),
+      "From - Wed Dec 03 10:00:00 2026\r\nFrom: store@example.com\r\nTo: me@example.com\r\nSubject: Windows Store TB\r\nMessage-ID: <win-tb-2@example.com>\r\nDate: Wed, 03 Dec 2026 10:00:00 +0000\r\n\r\nWIN-TB-MSIX-2026\r\n",
+    );
+    const msDb = join(appData, "Mailspring", "edgehill.db");
+    createMailspringDb(msDb);
+
+    const winEnv = { ...process.env, APPDATA: appData, LOCALAPPDATA: localAppData, MAILCRAWL_CLIENT_HOME: workDir, MAILCRAWL_CLIENT_PLATFORM: "win32" };
+    const report = await detectLocalMailClients({ home: workDir, platform: "win32", env: winEnv });
+    expect(report.clients.find((c) => c.id === "apple-mail")).toBeUndefined();
+    const tb = report.clients.find((c) => c.id === "thunderbird");
+    expect(tb?.detected).toBe(true);
+    expect(tb?.paths).toHaveLength(2);
+    expect(tb?.accounts).toContain("imap.gmail.com");
+    const ms = report.clients.find((c) => c.id === "mailspring");
+    expect(ms?.detected).toBe(true);
+    expect(ms?.readable).toBe(true);
+
+    const cliEntry = join(process.cwd(), "dist", "cli", "index.js");
+    const tbDataDir = join(workDir, "win-tb-data");
+    const tbSync = JSON.parse(
+      execFileSync(process.execPath, [cliEntry, "--data-dir", tbDataDir, "sync", "--source", "thunderbird", "--json"], { env: winEnv, encoding: "utf8" }),
+    ) as { added: number };
+    expect(tbSync.added).toBe(2);
+
+    const msDataDir = join(workDir, "win-ms-data");
+    const msSync = JSON.parse(
+      execFileSync(process.execPath, [cliEntry, "--data-dir", msDataDir, "sync", "--source", "mailspring", "--json"], { env: winEnv, encoding: "utf8" }),
+    ) as { added: number };
+    expect(msSync.added).toBe(1);
+  });
 });
