@@ -200,14 +200,13 @@ describe("CLI clients and local client sync", () => {
     );
     const dataDir = join(workDir, "cli-data");
     const env = { ...process.env, MAILCRAWL_CLIENT_HOME: workDir, MAILCRAWL_CLIENT_PLATFORM: "darwin" };
-    const tsxBin = join(process.cwd(), "node_modules", ".bin", "tsx");
-    const cliEntry = join(process.cwd(), "src", "cli", "index.ts");
+    const cliEntry = join(process.cwd(), "dist", "cli", "index.js");
 
-    const clientsRaw = execFileSync(tsxBin, [cliEntry, "clients", "--json"], { env, encoding: "utf8" });
+    const clientsRaw = execFileSync(process.execPath, [cliEntry, "clients", "--json"], { env, encoding: "utf8" });
     const clientsReport = JSON.parse(clientsRaw) as { clients: Array<{ id: string; detected: boolean }> };
     expect(clientsReport.clients.find((c) => c.id === "thunderbird")?.detected).toBe(true);
 
-    const syncRaw = execFileSync(tsxBin, [cliEntry, "--data-dir", dataDir, "sync", "--source", "thunderbird", "--json"], { env, encoding: "utf8" });
+    const syncRaw = execFileSync(process.execPath, [cliEntry, "--data-dir", dataDir, "sync", "--source", "thunderbird", "--json"], { env, encoding: "utf8" });
     const syncReport = JSON.parse(syncRaw) as { added: number; account: string };
     expect(syncReport.added).toBe(1);
     expect(syncReport.account).toBe("thunderbird");
