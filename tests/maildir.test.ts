@@ -7,6 +7,8 @@ import { Archive } from "../src/archive.js";
 import { FilesSource } from "../src/files-source.js";
 import { detectLocalMailClients } from "../src/local-clients.js";
 
+const FLAG_SEP = process.platform === "win32" ? ";" : ":";
+
 let workDir: string;
 
 beforeEach(() => {
@@ -38,7 +40,7 @@ describe("Maildir support in FilesSource", () => {
     mkdirSync(join(root, "tmp"), { recursive: true });
 
     writeFileSync(
-      join(root, "cur", "1765000001.M123P456.mailhost,S=512:2,S"),
+      join(root, "cur", `1765000001.M123P456.mailhost,S=512${FLAG_SEP}2,S`),
       makeMime({
         from: "alice@example.com",
         to: "me@example.com",
@@ -119,7 +121,7 @@ describe("Maildir support in FilesSource", () => {
       mkdirSync(join(folder.dir, "cur"), { recursive: true });
       mkdirSync(join(folder.dir, "new"), { recursive: true });
       writeFileSync(
-        join(folder.dir, "cur", "1001:2,S"),
+        join(folder.dir, "cur", `1001${FLAG_SEP}2,S`),
         makeMime({
           from: "sender@example.com",
           to: "me@example.com",
@@ -249,7 +251,7 @@ describe("Maildir support in FilesSource", () => {
       const res2 = await source2.collect();
       expect(res2.filesRead).toBe(0);
 
-      renameSync(newFile, join(inboxDir, "cur", "1765002000.M1P1.host:2,S"));
+      renameSync(newFile, join(inboxDir, "cur", `1765002000.M1P1.host${FLAG_SEP}2,S`));
       const source3 = new FilesSource({
         paths: [join(workDir, "Maildir")],
         account: "mbsync",
@@ -270,7 +272,7 @@ describe("Maildir support in FilesSource", () => {
     mkdirSync(join(maildir, "cur"), { recursive: true });
     mkdirSync(join(maildir, "new"), { recursive: true });
     writeFileSync(
-      join(maildir, "cur", "1765004000:2,S"),
+      join(maildir, "cur", `1765004000${FLAG_SEP}2,S`),
       makeMime({
         from: "ops@example.com",
         to: "me@example.com",
