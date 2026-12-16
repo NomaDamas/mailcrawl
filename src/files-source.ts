@@ -115,6 +115,16 @@ export function extractEmlxRaw(raw: Buffer): Buffer {
   return xmlIndex > 0 ? raw.subarray(0, xmlIndex) : raw;
 }
 
+function maildirMailboxName(filePath: string): string {
+  const folderName = basename(dirname(dirname(filePath))).normalize("NFC");
+  if (folderName.startsWith(".")) {
+    const cleaned = folderName.replace(/^\.+/u, "").replace(/\.+/gu, "/").trim();
+    if (cleaned.length > 0) return cleaned;
+  }
+  if (/^maildir$/iu.test(folderName)) return "INBOX";
+  return folderName || "INBOX";
+}
+
 function appleMailMailboxName(filePath: string): string {
   let cursor = dirname(filePath);
   for (let depth = 0; depth < 12; depth += 1) {
@@ -219,9 +229,11 @@ export class FilesSource implements MailSource {
           this.options.mailbox
           ?? (file.kind === "emlx"
             ? appleMailMailboxName(file.path)
-            : file.kind === "eml"
-              ? basename(dirname(file.path))
-              : basename(mboxPath, extname(mboxPath)) || "files")
+            : file.kind === "maildir"
+              ? maildirMailboxName(file.path)
+              : file.kind === "eml"
+                ? basename(dirname(file.path))
+                : basename(mboxPath, extname(mboxPath)) || "files")
         ).normalize("NFC");
         const accept = (entry: ReadEntry): void => {
           if ("error" in entry) {
@@ -245,7 +257,7 @@ export class FilesSource implements MailSource {
           if (checkpoint) pendingMessages.push(record);
           else messages.push(record);
         };
-        if (file.kind === "eml") await readEml(file, accept, false);
+        if (file.kind === "eml" || file.kind === "maildir") await readEml(file, accept, false);
         else if (file.kind === "emlx") await readEml(file, accept, true);
         else await readMbox(file, accept);
         if (checkpoint) {
@@ -285,9 +297,14 @@ interface MailFile {
   path: string;
   relPath: string;
   label: string;
-  kind: "eml" | "emlx" | "mbox";
+  kind: "eml" | "emlx" | "mbox" | "maildir";
   size: number;
   mtimeMs: number;
+}
+
+interface WalkEntry {
+  path: string;
+  kind?: "maildir";
 }
 
 type ParsedEntry = Omit<MailMessage, "accountId" | "mailbox">;
@@ -320,10 +337,11 @@ async function listMailFiles(
     const relPath = relOf(path);
     failures.push({ relPath, label: labelOf(relPath), error: `${what} cannot be read (${errorCode(error)})` });
   };
-  const paths = root.isFile ? [root.path] : await walk(root.path, (path, error) => fail(path, "directory", error));
+  const walked: WalkEntry[] = root.isFile ? [{ path: root.path }] : await walkRoot(root.path, (path, error) => fail(path, "directory", error));
   const files: MailFile[] = [];
-  for (const path of paths) {
-    let kind = mailKind(path);
+  for (const entry of walked) {
+    const { path } = entry;
+    let kind: MailFile["kind"] | undefined = entry.kind ?? mailKind(path);
     let info;
     if (!kind) {
       if (!includeExtensionlessMbox) continue;
@@ -349,7 +367,7 @@ async function listMailFiles(
   return { files, failures };
 }
 
-async function walk(directory: string, onError: (path: string, error: unknown) => void): Promise<string[]> {
+async function readMaildirLeaf(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
   let entries;
   try {
     entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
@@ -357,12 +375,51 @@ async function walk(directory: string, onError: (path: string, error: unknown) =
     onError(directory, error);
     return [];
   }
-  const output: string[] = [];
+  const output: WalkEntry[] = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const path = join(directory, entry.name);
+    if (entry.isFile()) output.push({ path, kind: "maildir" });
+    else if (entry.isSymbolicLink() && (await stat(path).catch(() => undefined))?.isFile()) output.push({ path, kind: "maildir" });
+  }
+  return output;
+}
+
+async function walkRoot(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
+  const leafName = basename(directory);
+  if (leafName === "cur" || leafName === "new") {
+    const parentEntries = await readdir(dirname(directory), { withFileTypes: true }).catch(() => []);
+    const siblingDirs = new Set(parentEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+    if (siblingDirs.has("cur") && (siblingDirs.has("new") || siblingDirs.has("tmp"))) {
+      return readMaildirLeaf(directory, onError);
+    }
+  }
+  return walk(directory, onError);
+}
+
+async function walk(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
+  let entries;
+  try {
+    entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (error) {
+    onError(directory, error);
+    return [];
+  }
+  const dirNames = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+  const isMaildir = dirNames.has("cur") && (dirNames.has("new") || dirNames.has("tmp"));
+  const output: WalkEntry[] = [];
   for (const entry of entries) {
     const path = join(directory, entry.name);
+    if (isMaildir && entry.isDirectory()) {
+      if (entry.name === "tmp") continue;
+      if (entry.name === "cur" || entry.name === "new") {
+        output.push(...await readMaildirLeaf(path, onError));
+        continue;
+      }
+    }
     if (entry.isDirectory()) output.push(...await walk(path, onError));
-    else if (entry.isFile()) output.push(path);
-    else if (entry.isSymbolicLink() && mailKind(path) && (await stat(path).catch(() => undefined))?.isFile()) output.push(path);
+    else if (entry.isFile()) output.push({ path });
+    else if (entry.isSymbolicLink() && mailKind(path) && (await stat(path).catch(() => undefined))?.isFile()) output.push({ path });
   }
   return output;
 }
