@@ -172,6 +172,7 @@ function thunderbirdRoots(home: string, platform: NodeJS.Platform, env: NodeJS.P
     join(home, ".thunderbird"),
     join(home, "snap", "thunderbird", "common", ".thunderbird"),
     join(home, ".var", "app", "org.mozilla.Thunderbird", ".thunderbird"),
+    join(home, ".var", "app", "eu.betterbird.Betterbird", ".thunderbird"),
   ];
 }
 
