@@ -1,14 +1,14 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import type { MailSource } from "./source.js";
 import type { MailMessage, SourceReadFailure, SourceReadResult } from "./types.js";
 import { MAX_BODY_CHARS } from "./files-source.js";
 
-export type LocalMailClientId = "apple-mail" | "thunderbird" | "mailspring";
+export type LocalMailClientId = "apple-mail" | "thunderbird" | "mailspring" | "em-client";
 
 export interface LocalMailClientInfo {
   readonly id: LocalMailClientId;
@@ -38,6 +38,12 @@ export interface MailspringSourceOptions {
   readonly mailbox?: string;
 }
 
+export interface EmClientSourceOptions {
+  readonly dbPath: string;
+  readonly account?: string;
+  readonly mailbox?: string;
+}
+
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
@@ -45,6 +51,47 @@ function errorCode(error: unknown): string | undefined {
 function isPermissionDenied(error: unknown): boolean {
   const code = errorCode(error);
   return code === "EPERM" || code === "EACCES";
+}
+
+function isSqliteLockError(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code && ["SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_PROTOCOL", "SQLITE_CANTOPEN", "EBUSY", "EPERM", "EACCES"].includes(code)) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /database is locked|database is busy|SQLITE_BUSY|SQLITE_LOCKED/iu.test(message);
+}
+
+function withReadonlySqlite<T>(dbPath: string, read: (db: Database.Database) => T): T {
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 1000 });
+    return read(db);
+  } catch (error) {
+    if (!isSqliteLockError(error)) throw error;
+  } finally {
+    db?.close();
+  }
+  const snapDir = mkdtempSync(join(tmpdir(), "mailcrawl-sqlite-snap-"));
+  let snapDb: Database.Database | undefined;
+  try {
+    const base = basename(dbPath);
+    const snapPath = join(snapDir, base);
+    copyFileSync(dbPath, snapPath);
+    for (const suffix of ["-wal", "-shm"] as const) {
+      if (existsSync(`${dbPath}${suffix}`)) {
+        try {
+          copyFileSync(`${dbPath}${suffix}`, `${snapPath}${suffix}`);
+        } catch {
+        }
+      }
+    }
+    snapDb = new Database(snapPath, { fileMustExist: true, timeout: 5000 });
+    return read(snapDb);
+  } finally {
+    snapDb?.close();
+    rmSync(snapDir, { recursive: true, force: true });
+  }
 }
 
 function resolveAppleMailAccountLabels(home: string, ids: readonly string[]): Map<string, string> {
@@ -322,6 +369,149 @@ function detectMailspring(home: string, platform: NodeJS.Platform, env: NodeJS.P
   };
 }
 
+function emClientRootPath(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string | null {
+  if (platform === "darwin") return join(home, "Library", "Application Support", "eM Client");
+  if (platform === "win32") {
+    const appData = env.APPDATA ?? join(home, "AppData", "Roaming");
+    return join(appData, "eM Client");
+  }
+  return null;
+}
+
+function discoverEmClientStores(targetPath: string): string[] {
+  if (!existsSync(targetPath)) return [];
+  try {
+    if (statSync(targetPath).isFile()) return [dirname(targetPath)];
+  } catch {
+    return [];
+  }
+  const stores: string[] = [];
+  const walkStores = (dir: string, depth: number): void => {
+    if (existsSync(join(dir, "mail_index.dat"))) {
+      stores.push(dir);
+    }
+    if (depth >= 3) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (entry.name.toLowerCase() === "search folders") continue;
+      walkStores(join(dir, entry.name), depth + 1);
+    }
+  };
+  walkStores(targetPath, 0);
+  return stores;
+}
+
+function extractEmClientEmailsFromValue(raw: string, out: Set<string>): void {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const visit = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item);
+          return;
+        }
+        if (typeof node !== "object" || node === null) return;
+        for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+          if (typeof value === "string" && /mail|email|address|user/iu.test(key) && value.includes("@")) {
+            const candidate = value.trim().toLowerCase();
+            if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(candidate)) out.add(candidate);
+          } else if (typeof value === "object" && value !== null) {
+            visit(value);
+          }
+        }
+      };
+      visit(JSON.parse(trimmed));
+      return;
+    } catch {
+    }
+  }
+  const tagRegex = /<(?:MailAddress|EmailAddress|Address|Username)>([^<\s]+@[^<\s]+)<\/(?:MailAddress|EmailAddress|Address|Username)>/giu;
+  for (const match of trimmed.matchAll(tagRegex)) {
+    const candidate = match[1]?.trim().toLowerCase();
+    if (candidate) out.add(candidate);
+  }
+}
+
+function readEmClientAccounts(rootDir: string): string[] {
+  const accountsPath = join(rootDir, "accounts.dat");
+  if (!existsSync(accountsPath)) return [];
+  const accounts = new Set<string>();
+  try {
+    withReadonlySqlite(accountsPath, (db) => {
+      for (const table of ["AccountsJson", "Accounts"] as const) {
+        const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+        if (!exists) continue;
+        const rows = db.prepare(`SELECT value FROM "${table}"`).all() as Array<{ value?: string | Buffer | null }>;
+        for (const row of rows) {
+          const text = typeof row.value === "string" ? row.value : Buffer.isBuffer(row.value) ? row.value.toString("utf8") : "";
+          if (text) extractEmClientEmailsFromValue(text, accounts);
+        }
+      }
+    });
+  } catch {
+  }
+  return [...accounts].sort();
+}
+
+function detectEmClient(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): LocalMailClientInfo | null {
+  const rootDir = emClientRootPath(home, platform, env);
+  if (rootDir === null) return null;
+  if (!existsSync(rootDir)) {
+    return {
+      id: "em-client",
+      name: "eM Client",
+      installed: false,
+      detected: false,
+      readable: false,
+      permissionRequired: null,
+      paths: [],
+      accounts: [],
+    };
+  }
+  const stores = discoverEmClientStores(rootDir);
+  if (stores.length === 0) {
+    return {
+      id: "em-client",
+      name: "eM Client",
+      installed: true,
+      detected: false,
+      readable: false,
+      permissionRequired: null,
+      paths: [],
+      accounts: [],
+    };
+  }
+  let readable = false;
+  for (const store of stores) {
+    try {
+      withReadonlySqlite(join(store, "mail_index.dat"), (db) => {
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+      });
+      readable = true;
+      break;
+    } catch {
+    }
+  }
+  const accounts = readEmClientAccounts(rootDir);
+  return {
+    id: "em-client",
+    name: "eM Client",
+    installed: true,
+    detected: true,
+    readable,
+    permissionRequired: null,
+    paths: [rootDir],
+    accounts: accounts.length > 0 ? accounts : stores.map((store) => basename(store)).sort(),
+  };
+}
+
 export async function detectLocalMailClients(options: DetectClientsOptions = {}): Promise<LocalMailClientsReport> {
   const env = options.env ?? process.env;
   const home = options.home ?? (env.MAILCRAWL_CLIENT_HOME?.trim() || homedir());
@@ -331,6 +521,8 @@ export async function detectLocalMailClients(options: DetectClientsOptions = {})
   if (appleMail !== null) clients.push(appleMail);
   clients.push(await detectThunderbird(home, rawPlatform, env));
   clients.push(detectMailspring(home, rawPlatform, env));
+  const emClient = detectEmClient(home, rawPlatform, env);
+  if (emClient !== null) clients.push(emClient);
   return { platform: rawPlatform, clients };
 }
 
@@ -541,6 +733,308 @@ export class MailspringSource implements MailSource {
     } finally {
       db?.close();
     }
+    return { messages, failures, unchanged: 0 };
+  }
+
+  async list(): Promise<MailMessage[]> {
+    const { messages, failures } = await this.collect();
+    if (failures.length > 0) throw new Error(failures[0].error);
+    return messages;
+  }
+}
+
+function decodePartBody(body: Buffer | string, contentType: string): string {
+  if (typeof body === "string") return body;
+  const charsetMatch = /charset\s*=\s*"?([^";\s]+)"?/iu.exec(contentType);
+  const charset = charsetMatch?.[1]?.trim();
+  if (charset && !/^utf-?8$/iu.test(charset)) {
+    try {
+      return new TextDecoder(charset, { fatal: false }).decode(body);
+    } catch {
+    }
+  }
+  return body.toString("utf8");
+}
+
+function readEmClientFolders(storeDir: string): Map<number, string> {
+  const folders = new Map<number, string>();
+  const foldersPath = join(storeDir, "folders.dat");
+  if (!existsSync(foldersPath)) return folders;
+  try {
+    withReadonlySqlite(foldersPath, (db) => {
+      const hasFolders = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Folders'").get();
+      if (!hasFolders) return;
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(Folders)").all() as Array<{ name?: string }>)
+          .map((col) => col.name)
+          .filter((name): name is string => typeof name === "string"),
+      );
+      const pathCol = cols.has("path") ? "path" : "NULL AS path";
+      const displayCol = cols.has("displayName") ? "displayName" : "NULL AS displayName";
+      const nameCol = cols.has("name") ? "name" : "NULL AS name";
+      const rows = db.prepare(`SELECT id, ${pathCol}, ${displayCol}, ${nameCol} FROM Folders`).all() as Array<{
+        id?: number;
+        path?: string | null;
+        displayName?: string | null;
+        name?: string | null;
+      }>;
+      for (const row of rows) {
+        if (typeof row.id !== "number") continue;
+        const rawPath = typeof row.path === "string" ? row.path.replace(/^\/+/u, "").trim() : "";
+        const displayName = typeof row.displayName === "string" ? row.displayName.trim() : "";
+        const name = typeof row.name === "string" ? row.name.trim() : "";
+        const resolved = (rawPath || displayName || name).normalize("NFC");
+        if (resolved) folders.set(row.id, resolved);
+      }
+    });
+  } catch {
+  }
+  return folders;
+}
+
+function readEmClientBodies(storeDir: string): Map<number, string> {
+  const bodies = new Map<number, string>();
+  const dataPath = join(storeDir, "mail_data.dat");
+  if (existsSync(dataPath)) {
+    try {
+      withReadonlySqlite(dataPath, (db) => {
+        const hasTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'LocalMailContents'").get();
+        if (!hasTable) return;
+        const rows = db
+          .prepare(
+            `SELECT id, partName, contentType, contentDisposition, partBody
+             FROM LocalMailContents
+             WHERE length(partBody) > 0
+               AND (lower(COALESCE(contentType, '')) LIKE 'text/plain%' OR lower(COALESCE(contentType, '')) LIKE 'text/html%')
+               AND lower(COALESCE(contentDisposition, '')) NOT LIKE 'attachment%'
+             ORDER BY id, partName`,
+          )
+          .all() as Array<{
+            id?: number;
+            contentType?: string | null;
+            partBody?: Buffer | string | null;
+          }>;
+        const plainById = new Map<number, string[]>();
+        const htmlById = new Map<number, string[]>();
+        for (const row of rows) {
+          if (typeof row.id !== "number" || row.partBody == null) continue;
+          const contentType = typeof row.contentType === "string" ? row.contentType : "";
+          const decoded = decodePartBody(row.partBody, contentType).trim();
+          if (!decoded) continue;
+          if (/^text\/plain/iu.test(contentType)) {
+            const list = plainById.get(row.id) ?? [];
+            list.push(decoded);
+            plainById.set(row.id, list);
+          } else {
+            const list = htmlById.get(row.id) ?? [];
+            list.push(decoded);
+            htmlById.set(row.id, list);
+          }
+        }
+        const ids = new Set<number>([...plainById.keys(), ...htmlById.keys()]);
+        for (const id of ids) {
+          const plainParts = plainById.get(id);
+          if (plainParts && plainParts.length > 0) {
+            bodies.set(id, plainParts.join("\n"));
+            continue;
+          }
+          const htmlParts = htmlById.get(id);
+          if (htmlParts && htmlParts.length > 0) {
+            const stripped = stripHtml(htmlParts.join("\n"));
+            if (stripped) bodies.set(id, stripped);
+          }
+        }
+      });
+    } catch {
+    }
+  }
+  const ftiPath = join(storeDir, "mail_fti.dat");
+  if (existsSync(ftiPath)) {
+    try {
+      withReadonlySqlite(ftiPath, (db) => {
+        const hasFti = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'LocalMailsIndex3_content'").get();
+        if (!hasFti) return;
+        const rows = db
+          .prepare("SELECT c0id AS id, c2content AS content FROM LocalMailsIndex3_content WHERE c2content IS NOT NULL AND length(c2content) > 0")
+          .all() as Array<{ id?: number; content?: string | null }>;
+        for (const row of rows) {
+          if (typeof row.id !== "number" || bodies.has(row.id) || typeof row.content !== "string") continue;
+          const text = row.content.trim();
+          if (text) bodies.set(row.id, text);
+        }
+      });
+    } catch {
+    }
+  }
+  return bodies;
+}
+
+function parseEmClientDateMs(tickDateMs: unknown, rawDate: unknown, rawReceivedDate: unknown): number {
+  if (typeof tickDateMs === "number" && Number.isFinite(tickDateMs) && tickDateMs > 0) return tickDateMs;
+  for (const candidate of [rawDate, rawReceivedDate]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+      if (candidate > 621355968000000000) return Math.floor((candidate - 621355968000000000) / 10000);
+      return candidate > 1e12 ? candidate : candidate * 1000;
+    }
+    if (typeof candidate === "string" && candidate.trim()) {
+      const parsed = Date.parse(candidate.trim());
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  return 0;
+}
+
+export class EmClientSource implements MailSource {
+  readonly account: string;
+
+  constructor(private readonly options: EmClientSourceOptions) {
+    this.account = options.account ?? "em-client";
+  }
+
+  async collect(): Promise<SourceReadResult> {
+    const messages: MailMessage[] = [];
+    const failures: SourceReadFailure[] = [];
+    const seenKeys = new Set<string>();
+    const stores = discoverEmClientStores(this.options.dbPath);
+
+    for (const storeDir of stores) {
+      const indexPath = join(storeDir, "mail_index.dat");
+      if (!existsSync(indexPath)) continue;
+      const storeLabel = basename(storeDir);
+      const folders = readEmClientFolders(storeDir);
+      const bodies = readEmClientBodies(storeDir);
+
+      try {
+        withReadonlySqlite(indexPath, (db) => {
+          const hasMailItems = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'MailItems'").get();
+          if (!hasMailItems) return;
+
+          const cols = new Set(
+            (db.prepare("PRAGMA table_info(MailItems)").all() as Array<{ name?: string }>)
+              .map((col) => col.name)
+              .filter((name): name is string => typeof name === "string"),
+          );
+          const colExpr = (name: string): string => (cols.has(name) ? `"${name}"` : `NULL AS "${name}"`);
+          const dateTickExpr =
+            cols.has("date") && cols.has("receivedDate")
+              ? `CASE
+                   WHEN typeof("date") = 'integer' AND "date" > 621355968000000000 THEN ("date" - 621355968000000000) / 10000
+                   WHEN typeof("receivedDate") = 'integer' AND "receivedDate" > 621355968000000000 THEN ("receivedDate" - 621355968000000000) / 10000
+                   ELSE NULL
+                 END AS tickDateMs`
+              : cols.has("date")
+                ? `CASE WHEN typeof("date") = 'integer' AND "date" > 621355968000000000 THEN ("date" - 621355968000000000) / 10000 ELSE NULL END AS tickDateMs`
+                : "NULL AS tickDateMs";
+
+          const addressesByParent = new Map<number, { from?: string; sender?: string; to: string[]; cc: string[] }>();
+          const hasAddresses = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'MailAddresses'").get();
+          if (hasAddresses) {
+            const addrRows = db
+              .prepare("SELECT parentId, type, position, address FROM MailAddresses ORDER BY parentId, type, position")
+              .all() as Array<{ parentId?: number; type?: number; address?: string | null }>;
+            for (const row of addrRows) {
+              if (typeof row.parentId !== "number" || typeof row.address !== "string") continue;
+              const address = row.address.trim();
+              if (!address) continue;
+              let entry = addressesByParent.get(row.parentId);
+              if (!entry) {
+                entry = { to: [], cc: [] };
+                addressesByParent.set(row.parentId, entry);
+              }
+              if (row.type === 1 && !entry.from) entry.from = address;
+              else if (row.type === 2 && !entry.sender) entry.sender = address;
+              else if (row.type === 4) entry.to.push(address);
+              else if (row.type === 5) entry.cc.push(address);
+            }
+          }
+
+          const categoriesByItem = new Map<number, string[]>();
+          const hasCategories = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'MailCategoryNames'").get();
+          if (hasCategories) {
+            const catRows = db
+              .prepare("SELECT id, categoryName FROM MailCategoryNames")
+              .all() as Array<{ id?: number; categoryName?: string | null }>;
+            for (const row of catRows) {
+              if (typeof row.id !== "number" || typeof row.categoryName !== "string" || !row.categoryName.trim()) continue;
+              const list = categoriesByItem.get(row.id) ?? [];
+              list.push(row.categoryName.trim());
+              categoriesByItem.set(row.id, list);
+            }
+          }
+
+          const itemRows = db
+            .prepare(
+              `SELECT "id", ${colExpr("folder")}, ${colExpr("date")}, ${colExpr("receivedDate")}, ${dateTickExpr},
+                      ${colExpr("subject")}, ${colExpr("inReplyTo")}, ${colExpr("messageId")}, ${colExpr("preview")}
+               FROM MailItems`,
+            )
+            .all() as Array<{
+              id: number;
+              folder?: number | null;
+              date?: number | string | null;
+              receivedDate?: number | string | null;
+              tickDateMs?: number | null;
+              subject?: string | null;
+              inReplyTo?: string | null;
+              messageId?: string | null;
+              preview?: string | null;
+            }>;
+
+          for (const row of itemRows) {
+            try {
+              const rawMsgId = typeof row.messageId === "string" && row.messageId.trim().length > 0 ? row.messageId.trim() : undefined;
+              const providerKey = rawMsgId ? `message-id:${rawMsgId}` : `em-client:${storeLabel}:${row.id}`;
+              const mailbox = (
+                this.options.mailbox
+                ?? (typeof row.folder === "number" ? folders.get(row.folder) : undefined)
+                ?? "INBOX"
+              ).normalize("NFC");
+              const dedupeKey = `${mailbox}\0${providerKey}`;
+              if (seenKeys.has(dedupeKey)) continue;
+              seenKeys.add(dedupeKey);
+
+              const addr = addressesByParent.get(row.id);
+              const subject = typeof row.subject === "string" ? row.subject : "";
+              const preview = typeof row.preview === "string" ? row.preview.trim() : "";
+              const bodyText = bodies.get(row.id) ?? preview;
+              const dateMs = parseEmClientDateMs(row.tickDateMs, row.date, row.receivedDate);
+              const inReplyTo = typeof row.inReplyTo === "string" && row.inReplyTo.trim().length > 0 ? row.inReplyTo.trim() : undefined;
+              const labels = categoriesByItem.get(row.id) ?? [];
+
+              messages.push({
+                accountId: this.account,
+                mailbox,
+                providerKey,
+                messageId: rawMsgId,
+                inReplyTo,
+                subject,
+                from: addr?.from ?? addr?.sender ?? "",
+                to: addr?.to ?? [],
+                cc: addr?.cc ?? [],
+                date: new Date(dateMs).toISOString(),
+                text: bodyText.slice(0, MAX_BODY_CHARS),
+                attachments: [],
+                labels,
+                sourceHash: createHash("sha256").update(`${providerKey}\0${dateMs}\0${subject}\0${bodyText.length}`).digest("hex"),
+              });
+            } catch (error) {
+              failures.push({
+                providerKey: `em-client:${storeLabel}:${row.id}`,
+                attempts: 1,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        });
+      } catch (error) {
+        failures.push({
+          providerKey: `em-client:${storeLabel}`,
+          attempts: 1,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
     return { messages, failures, unchanged: 0 };
   }
 
