@@ -1,14 +1,15 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { gunzipSync, inflateSync } from "node:zlib";
 import type { MailSource } from "./source.js";
 import type { MailMessage, SourceReadFailure, SourceReadResult } from "./types.js";
 import { MAX_BODY_CHARS } from "./files-source.js";
 
-export type LocalMailClientId = "apple-mail" | "thunderbird" | "mailspring";
+export type LocalMailClientId = "apple-mail" | "thunderbird" | "mailspring" | "spark";
 
 export interface LocalMailClientInfo {
   readonly id: LocalMailClientId;
@@ -38,6 +39,12 @@ export interface MailspringSourceOptions {
   readonly mailbox?: string;
 }
 
+export interface SparkSourceOptions {
+  readonly dbPath: string;
+  readonly account?: string;
+  readonly mailbox?: string;
+}
+
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
@@ -45,6 +52,47 @@ function errorCode(error: unknown): string | undefined {
 function isPermissionDenied(error: unknown): boolean {
   const code = errorCode(error);
   return code === "EPERM" || code === "EACCES";
+}
+
+function isSqliteLockError(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code && ["SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_PROTOCOL", "SQLITE_CANTOPEN", "EBUSY", "EPERM", "EACCES"].includes(code)) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /database is locked|database is busy|SQLITE_BUSY|SQLITE_LOCKED/iu.test(message);
+}
+
+function withReadonlySqlite<T>(dbPath: string, read: (db: Database.Database) => T): T {
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 1000 });
+    return read(db);
+  } catch (error) {
+    if (!isSqliteLockError(error)) throw error;
+  } finally {
+    db?.close();
+  }
+  const snapDir = mkdtempSync(join(tmpdir(), "mailcrawl-sqlite-snap-"));
+  let snapDb: Database.Database | undefined;
+  try {
+    const base = basename(dbPath);
+    const snapPath = join(snapDir, base);
+    copyFileSync(dbPath, snapPath);
+    for (const suffix of ["-wal", "-shm"] as const) {
+      if (existsSync(`${dbPath}${suffix}`)) {
+        try {
+          copyFileSync(`${dbPath}${suffix}`, `${snapPath}${suffix}`);
+        } catch {
+        }
+      }
+    }
+    snapDb = new Database(snapPath, { fileMustExist: true, timeout: 5000 });
+    return read(snapDb);
+  } finally {
+    snapDb?.close();
+    rmSync(snapDir, { recursive: true, force: true });
+  }
 }
 
 function resolveAppleMailAccountLabels(home: string, ids: readonly string[]): Map<string, string> {
@@ -321,6 +369,117 @@ function detectMailspring(home: string, platform: NodeJS.Platform, env: NodeJS.P
   };
 }
 
+function sparkCandidateDirs(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): readonly string[] | null {
+  if (platform === "darwin") {
+    return [
+      join(home, "Library", "Containers", "com.readdle.SparkDesktop.appstore", "Data", "Library", "Application Support", "Spark Desktop", "core-data"),
+      join(home, "Library", "Application Support", "Spark Desktop", "core-data"),
+      join(home, "Library", "Group Containers", "3L68KQB4HG.group.com.readdle.smartemail", "core-data"),
+      join(home, "Library", "Group Containers", "3L68KQB4HG.group.com.readdle.smartemail", "databases"),
+    ];
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA ?? join(home, "AppData", "Roaming");
+    const localAppData = env.LOCALAPPDATA ?? join(home, "AppData", "Local");
+    return [
+      join(appData, "Spark Desktop", "core-data"),
+      join(localAppData, "Spark Desktop", "core-data"),
+    ];
+  }
+  return null;
+}
+
+function readSparkAccounts(messagesDbPath: string): { readable: boolean; accounts: string[]; permissionDenied: boolean } {
+  const accounts = new Set<string>();
+  try {
+    withReadonlySqlite(messagesDbPath, (db) => {
+      const hasAccounts = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'accounts'").get();
+      if (hasAccounts) {
+        const cols = new Set(
+          (db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name?: string }>)
+            .map((col) => col.name)
+            .filter((name): name is string => typeof name === "string"),
+        );
+        const titleCol = cols.has("accountTitle") ? "accountTitle" : "NULL AS accountTitle";
+        const ownerCol = cols.has("ownerFullName") ? "ownerFullName" : "NULL AS ownerFullName";
+        const rows = db.prepare(`SELECT ${titleCol}, ${ownerCol} FROM accounts`).all() as Array<{
+          accountTitle?: string | null;
+          ownerFullName?: string | null;
+        }>;
+        for (const row of rows) {
+          const title = typeof row.accountTitle === "string" ? row.accountTitle.trim() : "";
+          const owner = typeof row.ownerFullName === "string" ? row.ownerFullName.trim() : "";
+          if (title.includes("@")) accounts.add(title.toLowerCase());
+          else if (title) accounts.add(title);
+          else if (owner) accounts.add(owner);
+        }
+      }
+      const hasLinked = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'linkedAccounts'").get();
+      if (hasLinked) {
+        const cols = new Set(
+          (db.prepare("PRAGMA table_info(linkedAccounts)").all() as Array<{ name?: string }>)
+            .map((col) => col.name)
+            .filter((name): name is string => typeof name === "string"),
+        );
+        const userCol = cols.has("accountUser") ? "accountUser" : "NULL AS accountUser";
+        const titleCol = cols.has("accountTitle") ? "accountTitle" : "NULL AS accountTitle";
+        const rows = db.prepare(`SELECT ${userCol}, ${titleCol} FROM linkedAccounts`).all() as Array<{
+          accountUser?: string | null;
+          accountTitle?: string | null;
+        }>;
+        for (const row of rows) {
+          for (const candidate of [row.accountUser, row.accountTitle]) {
+            if (typeof candidate === "string" && candidate.includes("@")) {
+              accounts.add(candidate.trim().toLowerCase());
+            }
+          }
+        }
+      }
+    });
+    return { readable: true, accounts: [...accounts], permissionDenied: false };
+  } catch (error) {
+    return { readable: false, accounts: [], permissionDenied: isPermissionDenied(error) };
+  }
+}
+
+function detectSpark(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): LocalMailClientInfo | null {
+  const candidates = sparkCandidateDirs(home, platform, env);
+  if (candidates === null) return null;
+  const paths: string[] = [];
+  const accounts = new Set<string>();
+  let readable = false;
+  let installed = false;
+  let permissionDenied = false;
+
+  for (const dir of candidates) {
+    const dbPath = join(dir, "messages.sqlite");
+    if (!existsSync(dbPath)) {
+      if (existsSync(dir)) installed = true;
+      continue;
+    }
+    installed = true;
+    paths.push(dir);
+    const inspected = readSparkAccounts(dbPath);
+    if (inspected.readable) {
+      readable = true;
+      for (const account of inspected.accounts) accounts.add(account);
+    } else if (inspected.permissionDenied) {
+      permissionDenied = true;
+    }
+  }
+
+  return {
+    id: "spark",
+    name: "Spark",
+    installed,
+    detected: paths.length > 0,
+    readable: paths.length > 0 && readable,
+    permissionRequired: !readable && permissionDenied && platform === "darwin" ? "full-disk-access" : null,
+    paths,
+    accounts: [...accounts].sort(),
+  };
+}
+
 export async function detectLocalMailClients(options: DetectClientsOptions = {}): Promise<LocalMailClientsReport> {
   const env = options.env ?? process.env;
   const home = options.home ?? (env.MAILCRAWL_CLIENT_HOME?.trim() || homedir());
@@ -330,6 +489,8 @@ export async function detectLocalMailClients(options: DetectClientsOptions = {})
   if (appleMail !== null) clients.push(appleMail);
   clients.push(await detectThunderbird(home, rawPlatform, env));
   clients.push(detectMailspring(home, rawPlatform, env));
+  const spark = detectSpark(home, rawPlatform, env);
+  if (spark !== null) clients.push(spark);
   return { platform: rawPlatform, clients };
 }
 
@@ -540,6 +701,283 @@ export class MailspringSource implements MailSource {
     } finally {
       db?.close();
     }
+    return { messages, failures, unchanged: 0 };
+  }
+
+  async list(): Promise<MailMessage[]> {
+    const { messages, failures } = await this.collect();
+    if (failures.length > 0) throw new Error(failures[0].error);
+    return messages;
+  }
+}
+
+function decodeSparkBlob(raw: Buffer | string): string {
+  if (typeof raw === "string") return raw;
+  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+    try {
+      return gunzipSync(raw).toString("utf8");
+    } catch {
+    }
+  }
+  if (raw.length >= 2 && raw[0] === 0x78) {
+    try {
+      return inflateSync(raw).toString("utf8");
+    } catch {
+    }
+  }
+  return raw.toString("utf8");
+}
+
+function parseSparkAddresses(raw: string | null | undefined): string[] {
+  if (typeof raw !== "string") return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  const pushEmail = (candidate: string): void => {
+    const angle = /<([^<>\s]+@[^<>\s]+)>/u.exec(candidate);
+    const email = (angle ? angle[1] : candidate).trim().replace(/^["']|["']$/gu, "");
+    if (email.includes("@") && !out.includes(email)) out.push(email);
+  };
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string") pushEmail(item);
+          else if (typeof item === "object" && item !== null) {
+            const obj = item as Record<string, unknown>;
+            for (const key of ["email", "address", "mailbox"] as const) {
+              if (typeof obj[key] === "string") {
+                pushEmail(obj[key]);
+                break;
+              }
+            }
+          }
+        }
+        return out;
+      }
+    } catch {
+    }
+  }
+  const parts = trimmed.split(/[\r\n;]+|,(?=(?:[^"]*"[^"]*")*[^"]*$)/u);
+  for (const part of parts) {
+    const segment = part.trim();
+    if (!segment) continue;
+    pushEmail(segment);
+  }
+  return out;
+}
+
+function readSparkFtsBodies(dataDir: string): Map<number, string> {
+  const bodies = new Map<number, string>();
+  const ftsPath = join(dataDir, "search_fts5.sqlite");
+  if (!existsSync(ftsPath)) return bodies;
+  try {
+    withReadonlySqlite(ftsPath, (db) => {
+      const hasTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messagesfts'").get();
+      if (!hasTable) return;
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(messagesfts)").all() as Array<{ name?: string }>)
+          .map((col) => col.name)
+          .filter((name): name is string => typeof name === "string"),
+      );
+      if (!cols.has("messagePk") || !cols.has("searchBody")) return;
+      const rows = db
+        .prepare("SELECT messagePk, searchBody FROM messagesfts WHERE searchBody IS NOT NULL AND length(searchBody) > 0")
+        .all() as Array<{ messagePk?: number | string | null; searchBody?: string | null }>;
+      for (const row of rows) {
+        const pk = Number(row.messagePk);
+        if (!Number.isFinite(pk) || typeof row.searchBody !== "string") continue;
+        const text = row.searchBody.trim();
+        if (text && !bodies.has(pk)) bodies.set(pk, text);
+      }
+    });
+  } catch {
+  }
+  return bodies;
+}
+
+function readSparkCacheBodies(dataDir: string): Map<number, string> {
+  const bodies = new Map<number, string>();
+  const cachePath = join(dataDir, "cache.sqlite");
+  if (!existsSync(cachePath)) return bodies;
+  try {
+    withReadonlySqlite(cachePath, (db) => {
+      const hasHtml = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messageBodyHtml'").get();
+      if (!hasHtml) return;
+      const rows = db
+        .prepare("SELECT messagePk, data FROM messageBodyHtml WHERE data IS NOT NULL AND length(data) > 0")
+        .all() as Array<{ messagePk?: number | null; data?: Buffer | string | null }>;
+      for (const row of rows) {
+        if (typeof row.messagePk !== "number" || row.data == null) continue;
+        const decoded = stripHtml(decodeSparkBlob(row.data));
+        if (decoded && !bodies.has(row.messagePk)) bodies.set(row.messagePk, decoded);
+      }
+    });
+  } catch {
+  }
+  return bodies;
+}
+
+function resolveSparkPaths(targetPath: string): { dataDir: string; messagesDbPath: string } {
+  if (existsSync(targetPath)) {
+    try {
+      if (statSync(targetPath).isFile()) {
+        return { dataDir: dirname(targetPath), messagesDbPath: targetPath };
+      }
+    } catch {
+    }
+  }
+  return { dataDir: targetPath, messagesDbPath: join(targetPath, "messages.sqlite") };
+}
+
+export class SparkSource implements MailSource {
+  readonly account: string;
+
+  constructor(private readonly options: SparkSourceOptions) {
+    this.account = options.account ?? "spark";
+  }
+
+  async collect(): Promise<SourceReadResult> {
+    const messages: MailMessage[] = [];
+    const failures: SourceReadFailure[] = [];
+    const { dataDir, messagesDbPath } = resolveSparkPaths(this.options.dbPath);
+    if (!existsSync(messagesDbPath)) return { messages, failures, unchanged: 0 };
+
+    const ftsBodies = readSparkFtsBodies(dataDir);
+    const cacheBodies = readSparkCacheBodies(dataDir);
+
+    withReadonlySqlite(messagesDbPath, (db) => {
+      const hasMessages = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get();
+      if (!hasMessages) return;
+
+      const folderNameByPk = new Map<number, string>();
+      const hasFolders = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'folders'").get();
+      if (hasFolders) {
+        const folderCols = new Set(
+          (db.prepare("PRAGMA table_info(folders)").all() as Array<{ name?: string }>)
+            .map((col) => col.name)
+            .filter((name): name is string => typeof name === "string"),
+        );
+        const pathCol = folderCols.has("folderPath") ? "folderPath" : "NULL AS folderPath";
+        const imapCol = folderCols.has("imapPath") ? "imapPath" : "NULL AS imapPath";
+        const nameCol = folderCols.has("folderName") ? "folderName" : "NULL AS folderName";
+        const folderRows = db.prepare(`SELECT pk, ${pathCol}, ${imapCol}, ${nameCol} FROM folders`).all() as Array<{
+          pk?: number;
+          folderPath?: string | null;
+          imapPath?: string | null;
+          folderName?: string | null;
+        }>;
+        for (const folder of folderRows) {
+          if (typeof folder.pk !== "number") continue;
+          const rawPath = typeof folder.folderPath === "string" ? folder.folderPath.replace(/^\/+/u, "").trim() : "";
+          const imapPath = typeof folder.imapPath === "string" ? folder.imapPath.replace(/^\/+/u, "").trim() : "";
+          const folderName = typeof folder.folderName === "string" ? folder.folderName.trim() : "";
+          const resolved = (rawPath || imapPath || folderName).normalize("NFC");
+          if (resolved) folderNameByPk.set(folder.pk, resolved);
+        }
+      }
+
+      const folderByMessagePk = new Map<number, string>();
+      const hasFolderInfo = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messageFoldersInfo'").get();
+      if (hasFolderInfo && folderNameByPk.size > 0) {
+        const infoRows = db
+          .prepare("SELECT messagePk, folderPk FROM messageFoldersInfo ORDER BY pk")
+          .all() as Array<{ messagePk?: number; folderPk?: number }>;
+        for (const row of infoRows) {
+          if (typeof row.messagePk !== "number" || typeof row.folderPk !== "number") continue;
+          if (folderByMessagePk.has(row.messagePk)) continue;
+          const name = folderNameByPk.get(row.folderPk);
+          if (name) folderByMessagePk.set(row.messagePk, name);
+        }
+      }
+
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(messages)").all() as Array<{ name?: string }>)
+          .map((col) => col.name)
+          .filter((name): name is string => typeof name === "string"),
+      );
+      const colExpr = (name: string): string => (cols.has(name) ? `"${name}"` : `NULL AS "${name}"`);
+      const rows = db
+        .prepare(
+          `SELECT "pk", ${colExpr("creationDate")}, ${colExpr("receivedDate")}, ${colExpr("inReplyTo")},
+                  ${colExpr("messageId")}, ${colExpr("messageFrom")}, ${colExpr("messageFromMailbox")},
+                  ${colExpr("messageSender")}, ${colExpr("messageTo")}, ${colExpr("messageCc")},
+                  ${colExpr("subject")}, ${colExpr("shortBody")}, ${colExpr("inInbox")},
+                  ${colExpr("inSent")}, ${colExpr("inDrafts")}
+           FROM messages`,
+        )
+        .all() as Array<{
+          pk: number;
+          creationDate?: number | null;
+          receivedDate?: number | null;
+          inReplyTo?: string | null;
+          messageId?: string | null;
+          messageFrom?: string | null;
+          messageFromMailbox?: string | null;
+          messageSender?: string | null;
+          messageTo?: string | null;
+          messageCc?: string | null;
+          subject?: string | null;
+          shortBody?: string | null;
+          inInbox?: number | null;
+          inSent?: number | null;
+          inDrafts?: number | null;
+        }>;
+
+      for (const row of rows) {
+        try {
+          const rawMsgId = typeof row.messageId === "string" && row.messageId.trim().length > 0 ? row.messageId.trim() : undefined;
+          const providerKey = rawMsgId ? `message-id:${rawMsgId}` : `spark:${row.pk}`;
+          const mailbox = (
+            this.options.mailbox
+            ?? folderByMessagePk.get(row.pk)
+            ?? (row.inDrafts ? "Drafts" : row.inSent ? "Sent" : row.inInbox ? "INBOX" : "Archive")
+          ).normalize("NFC");
+          const fromMailbox = typeof row.messageFromMailbox === "string" && row.messageFromMailbox.includes("@")
+            ? row.messageFromMailbox.trim()
+            : "";
+          const from = fromMailbox || parseSparkAddresses(row.messageFrom)[0] || parseSparkAddresses(row.messageSender)[0] || "";
+          const to = parseSparkAddresses(row.messageTo);
+          const cc = parseSparkAddresses(row.messageCc);
+          const rawDate =
+            typeof row.receivedDate === "number" && Number.isFinite(row.receivedDate) && row.receivedDate > 0
+              ? row.receivedDate
+              : typeof row.creationDate === "number" && Number.isFinite(row.creationDate) && row.creationDate > 0
+                ? row.creationDate
+                : 0;
+          const dateMs = rawDate > 1e12 ? rawDate : rawDate * 1000;
+          const subject = typeof row.subject === "string" ? row.subject : "";
+          const shortBody = typeof row.shortBody === "string" ? row.shortBody.trim() : "";
+          const bodyText = ftsBodies.get(row.pk) ?? cacheBodies.get(row.pk) ?? shortBody;
+          const inReplyTo = typeof row.inReplyTo === "string" && row.inReplyTo.trim().length > 0 ? row.inReplyTo.trim() : undefined;
+
+          messages.push({
+            accountId: this.account,
+            mailbox,
+            providerKey,
+            messageId: rawMsgId,
+            inReplyTo,
+            subject,
+            from,
+            to,
+            cc,
+            date: new Date(dateMs).toISOString(),
+            text: bodyText.slice(0, MAX_BODY_CHARS),
+            attachments: [],
+            labels: [],
+            sourceHash: createHash("sha256").update(`${providerKey}\0${dateMs}\0${subject}\0${bodyText.length}`).digest("hex"),
+          });
+        } catch (error) {
+          failures.push({
+            providerKey: `spark:${row.pk}`,
+            attempts: 1,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    });
+
     return { messages, failures, unchanged: 0 };
   }
 

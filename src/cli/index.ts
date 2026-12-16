@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Archive } from "../archive.js";
 import { FixtureSource, HimalayaSource } from "../source.js";
 import { FilesSource } from "../files-source.js";
-import { detectLocalMailClients, MailspringSource, type LocalMailClientId } from "../local-clients.js";
+import { detectLocalMailClients, MailspringSource, SparkSource, type LocalMailClientId } from "../local-clients.js";
 import type { EmbedderConfig, MailMessage, SearchFilters } from "../types.js";
 import { redactDiagnostic } from "../redact.js";
 import { inspectKoreanAnalyzer, resolveKiwiModelDir } from "../kiwi-runtime.js";
@@ -23,7 +23,7 @@ const SYNC_CHECKPOINT_BATCH_SIZE = 25;
 
 program
   .command("clients")
-  .description("Detect locally installed desktop email clients (Apple Mail, Thunderbird, Mailspring)")
+  .description("Detect locally installed desktop email clients (Apple Mail, Thunderbird, Mailspring, Spark)")
   .option("--home <path>", "override home directory for detection")
   .option("--json")
   .action(async (options: JsonOptions & { home?: string }) => {
@@ -33,7 +33,7 @@ program
 
 program
   .command("sync")
-  .option("--source <source>", "fixture, himalaya, files, apple-mail, thunderbird, mailspring, or auto", "himalaya")
+  .option("--source <source>", "fixture, himalaya, files, apple-mail, thunderbird, mailspring, spark, or auto", "himalaya")
   .option("--fixture <path>")
   .option("--path <path>", "files or local client source path (repeatable)", (value: string, previous: string[]) => previous.concat(value), [])
   .option("--account <name>", "account id (files source: defaults to the first --path name)")
@@ -48,7 +48,7 @@ program
   .option("--json")
   .action(async (options: SyncOptions, command: Command) => {
     const dataDir = command.parent!.opts().dataDir as string;
-    const supportedSources = ["fixture", "himalaya", "files", "apple-mail", "thunderbird", "mailspring", "auto"];
+    const supportedSources = ["fixture", "himalaya", "files", "apple-mail", "thunderbird", "mailspring", "spark", "auto"];
     if (!supportedSources.includes(options.source)) throw new Error(`unsupported source: ${options.source}`);
     if (options.source === "fixture" && !options.fixture) throw new Error("--fixture is required for fixture source");
     if (options.source === "himalaya" && !options.account) throw new Error("--account is required for himalaya source");
@@ -58,7 +58,7 @@ program
     try {
       const excludedCategories = (options.excludeCategory.length ? options.excludeCategory : ["spam", "promotions"])
         .filter((category) => !options.includeCategory.includes(category));
-      if (options.source === "apple-mail" || options.source === "thunderbird" || options.source === "mailspring" || options.source === "auto") {
+      if (options.source === "apple-mail" || options.source === "thunderbird" || options.source === "mailspring" || options.source === "spark" || options.source === "auto") {
         const report = await syncLocalClient(archive, options, excludedCategories);
         output(report, options.json);
         return;
@@ -594,6 +594,28 @@ async function syncSingleLocalClient(
     }
     const report = await archive.sync(messages, { excludedCategories });
     return { ...report, account: source.account, client: clientId, failures };
+  }
+  if (clientId === "spark") {
+    if (paths.length === 0) throw new Error("Spark database (messages.sqlite) was not found");
+    const allMessages: MailMessage[] = [];
+    const allFailures: Array<{ providerKey: string; attempts: number; error: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const dbPath of paths) {
+      const source = new SparkSource({ dbPath, account, mailbox: options.mailbox });
+      const { messages, failures } = await source.collect();
+      allFailures.push(...failures);
+      for (const message of messages) {
+        const key = `${message.mailbox}\0${message.providerKey}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        allMessages.push(message);
+      }
+    }
+    if (allMessages.length === 0 && allFailures.length > 0) {
+      throw new Error(`source read failed for all ${allFailures.length} message(s); no messages could be read`);
+    }
+    const report = await archive.sync(allMessages, { excludedCategories });
+    return { ...report, account, client: clientId, failures: allFailures };
   }
   const source = new FilesSource({
     paths: [...paths],
