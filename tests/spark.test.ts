@@ -67,7 +67,8 @@ function createSparkCoreData(coreDataDir: string): void {
         messageCc TEXT,
         subject TEXT,
         shortBody TEXT,
-        conversationPk INTEGER
+        conversationPk INTEGER,
+        meta TEXT
       );
     `);
 
@@ -98,8 +99,8 @@ function createSparkCoreData(coreDataDir: string): void {
       INSERT INTO messages (
         pk, accountPk, userPk, messageType, creationDate, receivedDate, inReplyTo,
         flags, unseen, starred, inInbox, inSent, inDrafts,
-        messageId, messageFrom, messageFromMailbox, messageSender, messageTo, messageCc, subject, shortBody, conversationPk
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        messageId, messageFrom, messageFromMailbox, messageSender, messageTo, messageCc, subject, shortBody, conversationPk, meta
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     insertMsg.run(
@@ -109,22 +110,23 @@ function createSparkCoreData(coreDataDir: string): void {
       0,
       1797327000,
       1797327000,
-      "<spark-parent-100@acme.io>",
+      "spark-parent-100@acme.io",
       0,
       0,
       1,
       1,
       0,
       0,
-      "<spark-101@acme.io>",
+      "spark-101@acme.io",
       "Alice Lead <alice@acme.io>",
       "alice@acme.io",
       null,
-      "Jeffrey Kim <jeffrey@example.com>, Bob <bob@acme.io>",
+      "Jeffrey Kim <jeffrey@example.com>,Bob <bob@acme.io>",
       "Carol <carol@acme.io>",
       "Spark FTS5 Full Body Message",
       "Short snippet only",
       1,
+      null,
     );
     insertMsg.run(
       102,
@@ -140,7 +142,7 @@ function createSparkCoreData(coreDataDir: string): void {
       0,
       0,
       0,
-      "<spark-102@korea.example>",
+      "spark-102@korea.example",
       "Park <park@korea.example>",
       "park@korea.example",
       null,
@@ -149,6 +151,7 @@ function createSparkCoreData(coreDataDir: string): void {
       "스파크 HTML 캐시 본문 테스트",
       "스니펫",
       2,
+      null,
     );
     insertMsg.run(
       103,
@@ -164,7 +167,7 @@ function createSparkCoreData(coreDataDir: string): void {
       0,
       1,
       0,
-      "<spark-103@acme.io>",
+      "spark-103@acme.io",
       "jeffrey@example.com",
       "jeffrey@example.com",
       null,
@@ -173,6 +176,32 @@ function createSparkCoreData(coreDataDir: string): void {
       "Spark Snippet Fallback Sent Mail",
       "Snippet fallback token SPARK-SNIPPET-303",
       3,
+      null,
+    );
+    insertMsg.run(
+      104,
+      1,
+      1,
+      0,
+      1797335000,
+      1797335000,
+      null,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      "spark-transcript-104@acme.io",
+      "Spark <spark@readdle.com>",
+      "spark@readdle.com",
+      null,
+      "jeffrey@example.com",
+      null,
+      "Meeting Transcript Should Be Excluded",
+      "Transcript snippet",
+      4,
+      JSON.stringify({ mtid: "transcript-104", mtskp: 1 }),
     );
 
     msgDb.prepare("INSERT INTO messageFoldersInfo (messagePk, folderPk, unifiedFolderPk) VALUES (?, ?, ?)").run(101, 10, 1);
@@ -193,8 +222,18 @@ function createSparkCoreData(coreDataDir: string): void {
         "101",
         "alice@acme.io",
         "jeffrey@example.com",
-        "Spark FTS5 Full Body Message",
-        "Full body indexed by Spark FTS5: SPARK-FTS5-TOKEN-101.",
+        "spark fts5 full body message",
+        "full body indexed by spark fts5: spark-fts5-token-101.",
+        "",
+      );
+    ftsDb
+      .prepare("INSERT INTO messagesfts (messagePk, messageFrom, messageTo, subject, searchBody, additionalText) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(
+        "102",
+        "park@korea.example",
+        "jeffrey@example.com",
+        "스파크 html 캐시 본문 테스트",
+        "안녕하세요, 스파크 gzip html 캐시 토큰 spark-gzip-html-202 입니다.",
         "",
       );
   } finally {
@@ -245,7 +284,7 @@ describe("Spark Desktop v3 & Classic SQLite support", () => {
       cc: ["carol@acme.io"],
       date: "2026-12-15T09:30:00.000Z",
     });
-    expect(ftsMsg?.text).toContain("SPARK-FTS5-TOKEN-101");
+    expect(ftsMsg?.text).toContain("spark-fts5-token-101");
 
     const htmlMsg = result.messages.find((m) => m.messageId === "<spark-102@korea.example>");
     expect(htmlMsg?.mailbox).toBe("계약");

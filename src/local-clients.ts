@@ -819,6 +819,14 @@ function readSparkCacheBodies(dataDir: string): Map<number, string> {
   return bodies;
 }
 
+function normalizeSparkMessageId(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "<>") return undefined;
+  if (trimmed.startsWith("<") && trimmed.endsWith(">")) return trimmed;
+  return `<${trimmed.replace(/^<+|>+$/gu, "")}>`;
+}
+
 function resolveSparkPaths(targetPath: string): { dataDir: string; messagesDbPath: string } {
   if (existsSync(targetPath)) {
     try {
@@ -898,6 +906,7 @@ export class SparkSource implements MailSource {
           .filter((name): name is string => typeof name === "string"),
       );
       const colExpr = (name: string): string => (cols.has(name) ? `"${name}"` : `NULL AS "${name}"`);
+      const whereClause = cols.has("meta") ? "WHERE (\"meta\" IS NULL OR \"meta\" NOT LIKE '%mtid%')" : "";
       const rows = db
         .prepare(
           `SELECT "pk", ${colExpr("creationDate")}, ${colExpr("receivedDate")}, ${colExpr("inReplyTo")},
@@ -905,7 +914,8 @@ export class SparkSource implements MailSource {
                   ${colExpr("messageSender")}, ${colExpr("messageTo")}, ${colExpr("messageCc")},
                   ${colExpr("subject")}, ${colExpr("shortBody")}, ${colExpr("inInbox")},
                   ${colExpr("inSent")}, ${colExpr("inDrafts")}
-           FROM messages`,
+           FROM messages
+           ${whereClause}`,
         )
         .all() as Array<{
           pk: number;
@@ -927,7 +937,7 @@ export class SparkSource implements MailSource {
 
       for (const row of rows) {
         try {
-          const rawMsgId = typeof row.messageId === "string" && row.messageId.trim().length > 0 ? row.messageId.trim() : undefined;
+          const rawMsgId = normalizeSparkMessageId(row.messageId);
           const providerKey = rawMsgId ? `message-id:${rawMsgId}` : `spark:${row.pk}`;
           const mailbox = (
             this.options.mailbox
@@ -949,8 +959,8 @@ export class SparkSource implements MailSource {
           const dateMs = rawDate > 1e12 ? rawDate : rawDate * 1000;
           const subject = typeof row.subject === "string" ? row.subject : "";
           const shortBody = typeof row.shortBody === "string" ? row.shortBody.trim() : "";
-          const bodyText = ftsBodies.get(row.pk) ?? cacheBodies.get(row.pk) ?? shortBody;
-          const inReplyTo = typeof row.inReplyTo === "string" && row.inReplyTo.trim().length > 0 ? row.inReplyTo.trim() : undefined;
+          const bodyText = cacheBodies.get(row.pk) ?? ftsBodies.get(row.pk) ?? shortBody;
+          const inReplyTo = normalizeSparkMessageId(row.inReplyTo);
 
           messages.push({
             accountId: this.account,
