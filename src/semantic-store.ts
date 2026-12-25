@@ -1,16 +1,3 @@
-/**
- * Semantic vector storage (issue #39).
- *
- * Vectors live in a real vector table — LanceDB (`<data-dir>/semantic.lance`)
- * with a typed `FixedSizeList<Float32>` column and SQL predicates pushed down
- * at query time — instead of JSON text in SQLite. SQLite remains the source of
- * truth for messages/chunks/FTS; the Lance table is a rebuildable semantic
- * index (same contract as MinSync's `documents.lance`).
- *
- * The embedder identity is persisted next to the table
- * (`<data-dir>/semantic.identity.json`). A mismatch requires a full rebuild,
- * never silent reuse.
- */
 import * as arrow from "apache-arrow";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +8,6 @@ export const SEMANTIC_TABLE = "semantic";
 export const SEMANTIC_IDENTITY_FILE = "semantic.identity.json";
 export const SEMANTIC_STORE_DIR = "semantic.lance";
 
-/** A vector row as stored in the semantic table. */
 export interface SemanticVectorDoc {
   chunkId: string;
   vector: number[];
@@ -30,15 +16,12 @@ export interface SemanticVectorDoc {
   mailbox: string;
   threadId: string;
   messageId: string;
-  /** Message date (ISO string) so `after`/`before` filters can be pushed down. */
   date: string;
-  /** Lowercased from address so `from` filters can be pushed down. */
   fromAddress: string;
 }
 
 export interface SemanticHit {
   chunkId: string;
-  /** Cosine similarity in [0, 1] (Lance `_distance` converted). */
   score: number;
 }
 
@@ -46,23 +29,16 @@ export interface SemanticStore {
   readonly kind: "lancedb" | "memory";
   readIdentity(): EmbedderIdentity | undefined;
   writeIdentity(identity: EmbedderIdentity): void;
-  /** Creates the vector table when missing, with the given dimension. */
   ensureTable(dimension: number): Promise<void>;
   upsert(docs: SemanticVectorDoc[]): Promise<void>;
   query(vector: number[], filters: SearchFilters, limit: number): Promise<SemanticHit[]>;
   countRows(): Promise<number>;
-  /** Stored content hash per chunk id (missing entries are unindexed or stale). */
   contentHashes(chunkIds: string[]): Promise<Map<string, string>>;
   listChunkIds(): Promise<string[]>;
   deleteChunkIds(chunkIds: string[]): Promise<void>;
   drop(): Promise<void>;
 }
 
-/**
- * Compares the identity fields that define the vector space: provider, model, dimension and the passage prefix,
- * which is embedded into every stored vector. The query prefix only changes how a query is embedded, so a
- * different one must not discard a built index. `runtimeBuild` and `indexedRevision` are informational.
- */
 export function sameEmbedder(left: EmbedderIdentity | undefined, right: EmbedderIdentity | undefined): boolean {
   if (!left || !right) return false;
   return left.provider === right.provider
@@ -71,11 +47,6 @@ export function sameEmbedder(left: EmbedderIdentity | undefined, right: Embedder
     && (left.passagePrefix ?? "") === (right.passagePrefix ?? "");
 }
 
-/**
- * Translate search filters into a Lance SQL predicate over the vector table.
- * Only `to` cannot be pushed down (it lives in SQLite `json_each`); the caller
- * over-fetches and post-filters it during hydration.
- */
 export function semanticFilterSql(filters: SearchFilters): string | undefined {
   const clauses: string[] = [];
   if (filters.accountId) clauses.push(`account_id = ${sqlString(filters.accountId)}`);
@@ -95,7 +66,6 @@ function validateDimension(dimension: number): void {
   if (!Number.isInteger(dimension) || dimension <= 0) throw new Error("semantic vector dimension must be a positive integer");
 }
 
-/** LanceDB-backed store. `open` creates the table; `openExisting` stays read-only when absent. */
 export class LanceSemanticStore implements SemanticStore {
   readonly kind = "lancedb" as const;
   private table?: lancedb.Table;
@@ -115,7 +85,6 @@ export class LanceSemanticStore implements SemanticStore {
     return store;
   }
 
-  /** Opens the store only when a semantic table already exists; never creates one. */
   static async openExisting(dataDir: string): Promise<LanceSemanticStore | undefined> {
     if (!existsSync(join(dataDir, SEMANTIC_STORE_DIR))) return undefined;
     const identityPath = join(dataDir, SEMANTIC_IDENTITY_FILE);
@@ -174,8 +143,6 @@ export class LanceSemanticStore implements SemanticStore {
     if (vector.length !== this.dimension) throw new Error(`query vector has dimension ${vector.length}, expected ${this.dimension}`);
     const table = await this.getTable();
     if ((await table.countRows()) === 0) return [];
-    // A vector argument always yields a VectorQuery at runtime; the declared
-    // union includes the string/FTS overloads which lack `.distanceType`.
     const vectorQuery = table.search(vector.map((value) => Number(value))) as lancedb.VectorQuery;
     let search = vectorQuery.distanceType("cosine").limit(limit);
     const where = semanticFilterSql(filters);
@@ -244,10 +211,6 @@ function emptySchemaTable(dimension: number): arrow.Table {
   ]));
 }
 
-/**
- * In-process store for `:memory:` archives (and unit tests): same contract as
- * the Lance store, mirroring MinSync's memory vector store.
- */
 export class MemorySemanticStore implements SemanticStore {
   readonly kind = "memory" as const;
   private readonly rows = new Map<string, SemanticVectorDoc>();
@@ -262,7 +225,6 @@ export class MemorySemanticStore implements SemanticStore {
   }
 
   async ensureTable(): Promise<void> {
-    // The memory store is untyped: rows define their own vector length.
   }
 
   async upsert(docs: SemanticVectorDoc[]): Promise<void> {

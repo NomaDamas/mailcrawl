@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesSnapshot, GrepHit, GrepOptions, MailMessage, NormalizedMessage, SearchFilters, SearchHit, SourceFileState, SyncOptions, SyncReport } from "./types.js";
+import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesCheckpoint, FilesSnapshot, GrepHit, GrepOptions, LexicalLanguage, MailMessage, NormalizedMessage, SearchFilters, SearchHit, SourceFileState, SyncOptions, SyncReport } from "./types.js";
 import { buildChunks } from "./chunk.js";
 import { normalizeMessage } from "./normalize.js";
 import { scopedId, snippet } from "./util.js";
@@ -14,7 +14,6 @@ export interface SemanticIndexReport {
   embedded: number;
   reused: number;
   archiveRevision: string;
-  /** True when the vector table was discarded and rebuilt from scratch. */
   rebuilt: boolean;
 }
 
@@ -31,11 +30,10 @@ export interface SemanticSummary {
 export class Archive {
   readonly db: Database.Database;
   private embedder?: Embedder;
-  private lexical?: LexicalAnalyzers;
+  private lexicalByLanguage = new Map<LexicalLanguage, LexicalAnalyzers>();
   private operationTail: Promise<void> = Promise.resolve();
   private lexicalRebuildRequired: boolean;
   private readonly embedderConfig?: EmbedderConfig;
-  /** Directory holding `archive.sqlite` (and `semantic.lance`); undefined for `:memory:` archives. */
   private readonly dataDir?: string;
   private store?: SemanticStore;
 
@@ -58,7 +56,8 @@ export class Archive {
   }
 
   close(): void {
-    void this.lexical?.close();
+    for (const analyzer of this.lexicalByLanguage.values()) void analyzer.close();
+    this.lexicalByLanguage.clear();
     this.db.close();
   }
 
@@ -66,11 +65,6 @@ export class Archive {
     return this.runExclusive(() => this.syncUnlocked(messages, options));
   }
 
-  /**
-   * Stored change-detection state for the files under one files-source root.
-   * State recorded under a different exclusion policy is ignored, so a policy
-   * change re-reads the files instead of leaving them excluded.
-   */
   sourceFileStates(rootKey: string, excludedCategories: string[] = DEFAULT_EXCLUDED_CATEGORIES): Map<string, SourceFileState> {
     const rows = this.db.prepare("SELECT rel_path, size, mtime_ms, failures, failed_entries FROM source_files WHERE root_key = ? AND policy = ?")
       .all(rootKey, policyKey(excludedCategories)) as { rel_path: string; size: number; mtime_ms: number; failures: string; failed_entries: string }[];
@@ -79,7 +73,6 @@ export class Archive {
     }]));
   }
 
-  /** Returns the stored Himalaya envelope fingerprint when the exclusion policy also matches. */
   messageSourceHash(accountId: string, mailbox: string, providerKey: string, excludedCategories: string[] = DEFAULT_EXCLUDED_CATEGORIES): string | undefined {
     const row = this.db.prepare("SELECT source_hash FROM source_message_states WHERE provider_key = ? AND policy = ?")
       .get(scopedId(accountId, mailbox, providerKey), policyKey(excludedCategories)) as { source_hash: string } | undefined;
@@ -96,14 +89,12 @@ export class Archive {
       messageCount: count("messages"),
       chunkCount,
       embeddingBacklog: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count),
-      // Vectors live in the Lance table now; queue-complete rows are committed 1:1 with them.
       vectorCount: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'complete'").get() as { count: number }).count),
       archiveRevision: this.revision(),
       fts: { status: metadata?.version === LEXICAL_ANALYZER_VERSION && ftsRows === chunkCount ? "healthy" : "stale", rows: ftsRows },
     };
   }
 
-  /** Semantic index health from the vector-store identity plus the embedding queue. */
   async semanticSummary(): Promise<SemanticSummary> {
     const stats = this.status();
     const base = { vectorCount: stats.vectorCount, embeddingBacklog: stats.embeddingBacklog, archiveRevision: stats.archiveRevision };
@@ -124,6 +115,18 @@ export class Archive {
     return { status: "healthy", ...detail };
   }
 
+  private async ensureLexical(required: LexicalLanguage[]): Promise<void> {
+    for (const language of required) {
+      if (this.lexicalByLanguage.has(language)) continue;
+      this.lexicalByLanguage.set(language, await createLexicalAnalyzers([language]));
+    }
+  }
+
+  private async tokenizeLexical(language: LexicalLanguage, text: string): Promise<string> {
+    await this.ensureLexical([language]);
+    return this.lexicalByLanguage.get(language)!.tokenize(language, text);
+  }
+
   private async syncUnlocked(messages: MailMessage[], options: SyncOptions = {}): Promise<SyncReport> {
     for (const message of messages) {
       if (typeof message.providerKey !== "string" || !message.providerKey.trim()) throw new Error("message provider identity is required");
@@ -141,17 +144,21 @@ export class Archive {
     validateStoredIdentities(this.db, normalized);
     const excluded = normalized.filter((message) => message.categories.some((category) => excludedCategories.has(category)));
     const included = normalized.filter((message) => !message.categories.some((category) => excludedCategories.has(category)));
-    const existing = this.db.prepare("SELECT provider_key, normalized_hash FROM messages").all() as {
-      provider_key: string; normalized_hash: string;
-    }[];
-    const previous = new Map(existing.map((row) => [row.provider_key, row.normalized_hash]));
+    const previous = new Map<string, string>();
+    if (included.length > 0) {
+      const lookupHash = this.db.prepare("SELECT normalized_hash FROM messages WHERE provider_key = ?");
+      for (const message of included) {
+        const row = lookupHash.get(message.providerKey) as { normalized_hash: string } | undefined;
+        if (row) previous.set(message.providerKey, row.normalized_hash);
+      }
+    }
     let added = 0;
     let updated = 0;
     let unchanged = 0;
     const touched = options.touchedThreadIds ?? new Set<string>();
     const rebuildLexical = this.lexicalRebuildRequired;
     const required = [...new Set(included.flatMap((message) => languagesForText(`${message.subject} ${message.text}`)))];
-    if (required.length) this.lexical = await createLexicalAnalyzers(required);
+    await this.ensureLexical(required);
     const analyzedChunks = new Map<string, Map<string, string>>();
     for (const message of included) {
       const oldHash = previous.get(message.providerKey);
@@ -160,7 +167,7 @@ export class Archive {
         const tokens = new Map<string, string>();
         for (const language of lexicalFields()) {
           tokens.set(language, languagesForText(chunk.text).includes(language)
-            ? await this.lexical!.tokenize(language, chunk.text)
+            ? await this.tokenizeLexical(language, chunk.text)
             : "");
         }
         analyzedChunks.set(chunk.chunkId, tokens);
@@ -189,7 +196,9 @@ export class Archive {
       ON CONFLICT(id) DO UPDATE SET version=excluded.version, rebuilt_at=excluded.rebuilt_at`).run(LEXICAL_ANALYZER_VERSION);
     this.lexicalRebuildRequired = false;
     for (const message of excluded) this.removeMessage(message.providerKey);
-    const deleted = options.files ? this.reconcileFiles(options.files, policy) : 0;
+    let deleted = 0;
+    if (options.filesCheckpoint) deleted += this.checkpointFiles(options.filesCheckpoint, policy);
+    if (options.files) deleted += this.reconcileFiles(options.files, policy);
     const chunks = Number((this.db.prepare("SELECT COUNT(*) AS count FROM chunks").get() as { count: number }).count);
     const backlog = Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count);
     return {
@@ -201,23 +210,55 @@ export class Archive {
     };
   }
 
-  /**
-   * Applies a files-source snapshot: records which file holds which message,
-   * stores per-file change-detection state, and deletes every message whose
-   * last holding file (or mbox entry) disappeared.
-   *
-   * - Stored files at or below a path that could not be listed are kept.
-   * - An unreadable file keeps its links. A partial read replaces the file's
-   *   links only when every message the file held is still present; otherwise
-   *   a newly broken entry may be one of them, so nothing is released and the
-   *   entry stays "new" until it is fixed or deleted.
-   * - With an explicit account (`authoritative`), stored roots of the account
-   *   that are not in this snapshot (a dropped `--path`, a moved or renamed
-   *   root, a changed `--mailbox`) are released, but only by a sync with no
-   *   failure and no unlisted path, stored failures of unchanged files
-   *   included: a broken entry under a moved root may be a message only the
-   *   old root still links. Until then the old root stays registered.
-   */
+  private checkpointFiles(checkpoint: FilesCheckpoint, policy: string): number {
+    const commit = this.db.transaction(() => {
+      const released = new Set<string>();
+      const linksOf = this.db.prepare("SELECT provider_key FROM source_file_messages WHERE root_key = ? AND rel_path = ?");
+      const dropLinks = this.db.prepare("DELETE FROM source_file_messages WHERE root_key = ? AND rel_path = ?");
+      const dropState = this.db.prepare("DELETE FROM source_files WHERE root_key = ? AND rel_path = ?");
+      const addLink = this.db.prepare("INSERT OR IGNORE INTO source_file_messages(root_key, rel_path, provider_key) VALUES (?, ?, ?)");
+      const storedFailedEntries = this.db.prepare("SELECT failed_entries FROM source_files WHERE root_key = ? AND rel_path = ?");
+      const release = (rootKey: string, relPath: string): void => {
+        for (const row of linksOf.all(rootKey, relPath) as { provider_key: string }[]) released.add(row.provider_key);
+        dropLinks.run(rootKey, relPath);
+      };
+      const registerRoot = this.db.prepare("INSERT INTO source_roots(root_key, account_id) VALUES (?, ?) ON CONFLICT(root_key) DO UPDATE SET account_id=excluded.account_id");
+      for (const rootKey of checkpoint.rootKeys) registerRoot.run(rootKey, checkpoint.accountId);
+      const saveState = this.db.prepare(`INSERT INTO source_files(root_key, rel_path, account_id, size, mtime_ms, policy, failures, failed_entries)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(root_key, rel_path) DO UPDATE SET account_id=excluded.account_id, size=excluded.size,
+          mtime_ms=excluded.mtime_ms, policy=excluded.policy, failures=excluded.failures, failed_entries=excluded.failed_entries`);
+      for (const file of checkpoint.files) {
+        if (!file.changed) continue;
+        const current = file.messages.map((message) => scopedId(checkpoint.accountId, message.mailbox, message.providerKey));
+        let failedEntries = file.failedEntries;
+        if (file.status === "complete") release(file.rootKey, file.relPath);
+        else if (file.status === "partial") {
+          const reread = new Set(current);
+          const missing = (linksOf.all(file.rootKey, file.relPath) as { provider_key: string }[]).some((row) => !reread.has(row.provider_key));
+          if (!missing) release(file.rootKey, file.relPath);
+          else {
+            const stored = storedFailedEntries.get(file.rootKey, file.relPath) as { failed_entries: string } | undefined;
+            failedEntries = stored ? JSON.parse(stored.failed_entries) as string[] : [];
+          }
+        }
+        for (const providerKey of current) addLink.run(file.rootKey, file.relPath, providerKey);
+        if (file.status === "unreadable") dropState.run(file.rootKey, file.relPath);
+        else saveState.run(file.rootKey, file.relPath, checkpoint.accountId, file.size, file.mtimeMs, policy, JSON.stringify(file.failures), JSON.stringify(failedEntries));
+      }
+      const stillLinked = this.db.prepare("SELECT 1 FROM source_file_messages WHERE provider_key = ? LIMIT 1");
+      const indexed = this.db.prepare("SELECT 1 FROM messages WHERE provider_key = ?");
+      let deleted = 0;
+      for (const providerKey of released) {
+        if (stillLinked.get(providerKey)) continue;
+        if (indexed.get(providerKey)) deleted++;
+        this.removeMessage(providerKey);
+      }
+      return deleted;
+    });
+    return commit();
+  }
+
   private reconcileFiles(snapshot: FilesSnapshot, policy: string): number {
     const reconcile = this.db.transaction(() => {
       const released = new Set<string>();
@@ -262,7 +303,6 @@ export class Archive {
           const missing = (linksOf.all(file.rootKey, file.relPath) as { provider_key: string }[]).some((row) => !reread.has(row.provider_key));
           if (!missing) release(file.rootKey, file.relPath);
           else {
-            // Keep the newly broken entries "new" so the next read is partial too.
             const stored = storedFailedEntries.get(file.rootKey, file.relPath) as { failed_entries: string } | undefined;
             failedEntries = stored ? JSON.parse(stored.failed_entries) as string[] : [];
           }
@@ -303,10 +343,10 @@ export class Archive {
       throw new Error("lexical indexes are stale; run sync before multilingual search");
     }
     const languages = languagesForText(query);
-    if (languages.length) this.lexical ??= await createLexicalAnalyzers(languages);
+    await this.ensureLexical(languages);
     const lists = [this.searchLexicalTable("chunks_fts", query, filters, limit * 2)];
     for (const language of languagesForText(query)) {
-      lists.push(this.searchLexicalTable(`chunks_fts_${language}`, await this.lexical!.tokenize(language, query), filters, limit * 2));
+      lists.push(this.searchLexicalTable(`chunks_fts_${language}`, await this.tokenizeLexical(language, query), filters, limit * 2));
     }
     const merged = new Map<string, { hit: SearchHit; score: number }>();
     const k = 60;
@@ -332,8 +372,6 @@ export class Archive {
     const existingIdentity = store.readIdentity();
     const orphanedTable = !existingIdentity && (await store.countRows()) > 0;
     if (rebuild || orphanedTable || (existingIdentity && !sameEmbedder(existingIdentity, expected))) {
-      // Identity is data: a mismatch, a missing sidecar next to existing
-      // vectors, or an explicit rebuild discards the table. Never silent reuse.
       if (existingIdentity || rebuild || orphanedTable) {
         await store.drop();
         rebuilt = true;
@@ -376,9 +414,6 @@ export class Archive {
     for (let offset = 0; ; offset += batchSize) {
       const rows = pageQuery.all(batchSize, offset) as ChunkPageRow[];
       if (!rows.length) break;
-      // Reuse is decided against the stored vectors' content hashes, so a
-      // re-enqueued queue row (or a crash between the Lance commit and the
-      // queue commit) never re-embeds an unchanged chunk.
       const storedHashes = await store.contentHashes(rows.map((row) => row.chunk_id));
       const batch: ChunkPageRow[] = [];
       for (const row of rows) {
@@ -406,8 +441,6 @@ export class Archive {
         fromAddress: row.from_address,
       }));
       await store.upsert(docs);
-      // Per-batch commit: the Lance upsert lands first, then the queue rows.
-      // A crash in between re-embeds at most one batch on the next run.
       const commit = this.db.transaction(() => {
         for (const doc of docs) {
           completeQueueRow.run(doc.chunkId);
@@ -421,7 +454,6 @@ export class Archive {
     return { embedded, reused, archiveRevision: this.revision(), rebuilt };
   }
 
-  /** Vector rows left behind by removed messages are swept at index time. */
   private async sweepOrphanedVectors(store: SemanticStore): Promise<void> {
     const chunkIds = new Set((this.db.prepare("SELECT chunk_id FROM chunks").all() as { chunk_id: string }[]).map((row) => row.chunk_id));
     const stored = await store.listChunkIds();
@@ -497,7 +529,6 @@ export class Archive {
       throw new Error(`semantic index embedder mismatch: indexed with ${embedderIdentityLabel(identity)}, active embedder is ${embedderIdentityLabel(expected)}; run mailcrawl index to rebuild`);
     }
     const queryVector = await (await this.getEmbedder()).embedQuery(query);
-    // `to` lives in SQLite json_each, so it cannot be a Lance predicate: over-fetch, then post-filter.
     const fetchLimit = filters.to ? Math.min(limit * 10, 1000) : limit;
     const hits = await store.query(queryVector, filters, fetchLimit);
     if (!hits.length) return [];
@@ -541,10 +572,6 @@ export class Archive {
       .map(({ hit, score }) => ({ ...hit, score }));
   }
 
-  /**
-   * Exact substring or regex grep over parsed email chunks (subject, latest body, quoted body,
-   * and extracted attachment text) with zero tokenization or model invocation.
-   */
   grep(pattern: string, options: GrepOptions = {}): GrepHit[] {
     if (!pattern) throw new Error("empty grep pattern");
     const flags = options.ignoreCase ? "i" : "";
@@ -564,7 +591,6 @@ export class Archive {
     const params: unknown[] = [];
     addFilters(clauses, params, filters);
 
-    // Push a coarse SQLite LIKE prefilter for literal patterns to avoid full JS scan of non-matching rows.
     if (options.literal) {
       const escaped = pattern.replace(/[\\%_]/g, "\\$&");
       const likePattern = `%${escaped}%`;
@@ -589,7 +615,6 @@ export class Archive {
       let countForMsg = existingCount;
       const toList = JSON.parse(row.to_addresses) as string[];
 
-      // Match subject at most once per message.
       if (!subjectMatched.has(row.message_id) && matcher.test(row.subject)) {
         subjectMatched.add(row.message_id);
         countForMsg += 1;
@@ -758,7 +783,6 @@ export class Archive {
     for (const row of rows) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(row.rowid);
     for (const language of lexicalFields()) this.db.prepare(`DELETE FROM chunks_fts_${language} WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE message_id = (SELECT message_id FROM messages WHERE provider_key = ?))`).run(providerKey);
     this.db.prepare("DELETE FROM embedding_queue WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE message_id = (SELECT message_id FROM messages WHERE provider_key = ?))").run(providerKey);
-    // Stale vector rows are swept from the Lance table at the next index run.
     this.db.prepare("DELETE FROM messages WHERE provider_key = ?").run(providerKey);
   }
 
@@ -812,7 +836,6 @@ export class Archive {
     return this.embedder;
   }
 
-  /** Opens (and creates if needed) the semantic vector store for indexing. */
   private async getStore(): Promise<SemanticStore> {
     if (this.store) return this.store;
     if (this.dataDir === undefined) {
@@ -824,7 +847,6 @@ export class Archive {
     return this.store;
   }
 
-  /** Opens the store only when one already exists; read paths never create. */
   private async findStore(): Promise<SemanticStore | undefined> {
     if (this.store) return this.store;
     if (this.dataDir === undefined) return undefined;
@@ -908,8 +930,6 @@ function migrate(db: Database.Database): void {
     body_quoted, forwarded_text, attachment_text,
     tokenize = 'unicode61'
   );`);
-  // Legacy (pre-#39) semantic_vectors table: add the model column when an old
-  // archive still carries it, so indexSemantic can import or discard it.
   const legacyVectorsPresent = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'semantic_vectors'").get() !== undefined;
   if (legacyVectorsPresent) {
     const vectorColumns = db.prepare("PRAGMA table_info(semantic_vectors)").all() as Array<{ name: string }>;
@@ -950,7 +970,6 @@ function addFilters(clauses: string[], params: unknown[], filters: SearchFilters
 
 const DEFAULT_EXCLUDED_CATEGORIES = ["spam", "promotions"];
 
-/** Canonical form of an exclusion policy, stored with files-source state. */
 function policyKey(excludedCategories: string[]): string {
   return JSON.stringify([...new Set(excludedCategories.map(normalizeCategory))].sort());
 }

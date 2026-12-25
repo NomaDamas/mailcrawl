@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Archive } from "../archive.js";
 import { FixtureSource, HimalayaSource } from "../source.js";
 import { FilesSource } from "../files-source.js";
+import { detectLocalMailClients, EmClientSource, MailspringSource, SparkSource, type LocalMailClientId } from "../local-clients.js";
 import type { EmbedderConfig, MailMessage, SearchFilters } from "../types.js";
 import { redactDiagnostic } from "../redact.js";
 import { inspectKoreanAnalyzer, resolveKiwiModelDir } from "../kiwi-runtime.js";
@@ -21,10 +22,20 @@ program.option("--data-dir <path>", "archive directory", process.env.MAILCRAWL_D
 const SYNC_CHECKPOINT_BATCH_SIZE = 25;
 
 program
+  .command("clients")
+  .description("Detect locally installed desktop email clients (Apple Mail, Thunderbird, Mailspring, eM Client, Spark)")
+  .option("--home <path>", "override home directory for detection")
+  .option("--json")
+  .action(async (options: JsonOptions & { home?: string }) => {
+    const report = await detectLocalMailClients(options.home ? { home: options.home } : {});
+    output(report, options.json);
+  });
+
+program
   .command("sync")
-  .option("--source <source>", "fixture, himalaya, or files", "himalaya")
+  .option("--source <source>", "fixture, himalaya, files, apple-mail, thunderbird, mailspring, em-client, spark, or auto", "himalaya")
   .option("--fixture <path>")
-  .option("--path <path>", "files source: .eml file, .mbox/.mbx archive, or directory (repeatable)", (value: string, previous: string[]) => previous.concat(value), [])
+  .option("--path <path>", "files or local client source path (repeatable)", (value: string, previous: string[]) => previous.concat(value), [])
   .option("--account <name>", "account id (files source: defaults to the first --path name)")
   .option("--mailbox <name>", "mailbox name (himalaya: INBOX; files: mbox file name or .eml directory name)")
   .option("--backend <name>")
@@ -37,7 +48,8 @@ program
   .option("--json")
   .action(async (options: SyncOptions, command: Command) => {
     const dataDir = command.parent!.opts().dataDir as string;
-    if (!["fixture", "himalaya", "files"].includes(options.source)) throw new Error(`unsupported source: ${options.source}`);
+    const supportedSources = ["fixture", "himalaya", "files", "apple-mail", "thunderbird", "mailspring", "em-client", "spark", "auto"];
+    if (!supportedSources.includes(options.source)) throw new Error(`unsupported source: ${options.source}`);
     if (options.source === "fixture" && !options.fixture) throw new Error("--fixture is required for fixture source");
     if (options.source === "himalaya" && !options.account) throw new Error("--account is required for himalaya source");
     if (options.source === "files" && options.path.length === 0) throw new Error("--path is required for files source");
@@ -46,17 +58,18 @@ program
     try {
       const excludedCategories = (options.excludeCategory.length ? options.excludeCategory : ["spam", "promotions"])
         .filter((category) => !options.includeCategory.includes(category));
+      if (options.source === "apple-mail" || options.source === "thunderbird" || options.source === "mailspring" || options.source === "em-client" || options.source === "spark" || options.source === "auto") {
+        const report = await syncLocalClient(archive, options, excludedCategories);
+        output(report, options.json);
+        return;
+      }
       if (options.source === "files") {
         const source = new FilesSource({
           paths: options.path, account: options.account, mailbox: options.mailbox,
           previous: (rootKey) => archive.sourceFileStates(rootKey, excludedCategories),
         });
-        const { messages, failures, duplicates, snapshot } = await source.collect();
-        if (messages.length === 0 && failures.length > 0 && snapshot.files.every((file) => file.changed && file.messages.length === 0)) {
-          throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read: ${failures.slice(0, 3).map((failure) => failure.providerKey).join(", ")}`);
-        }
-        const report = await archive.sync(messages, { excludedCategories, files: snapshot });
-        output({ ...report, account: source.account, files: snapshot.files.length, filesRead: snapshot.files.filter((file) => file.changed).length, duplicates, failures }, options.json);
+        const report = await syncFilesStreamed(archive, source, excludedCategories);
+        output(report, options.json);
         return;
       }
       if (options.source === "himalaya") {
@@ -423,7 +436,6 @@ function filters(options: FilterCliOptions): SearchFilters {
 }
 function embedderConfig(options: EmbedOptions): EmbedderConfig {
   if (process.env.MAILCRAWL_EMBEDDER === "mock") return { provider: "mock", batchSize: optionalCount(options.batchSize) };
-  // "local" was the pre-#39 default; it names the same in-process path as "native".
   const provider = options.provider === "local" ? "native" : options.provider ?? "inl";
   if (provider === "loopback-http" || provider === "tei" || provider === "openai") {
     const url = options.embedUrl ?? process.env.MAILCRAWL_EMBED_URL;
@@ -507,4 +519,167 @@ function output(value: unknown, json?: boolean): void {
 }
 function collect(value: string, previous: string[]): string[] {
   return previous.concat(value.toLocaleLowerCase());
+}
+
+async function syncFilesStreamed(
+  archive: Archive,
+  source: FilesSource,
+  excludedCategories: string[],
+): Promise<Record<string, unknown>> {
+  let added = 0;
+  let updated = 0;
+  let deleted = 0;
+  let unchanged = 0;
+  let excluded = 0;
+  const excludedByReason: Record<string, number> = {};
+  const touchedThreadIds = new Set<string>();
+  const { failures, duplicates, snapshot, filesRead, messagesRead } = await source.collect({
+    checkpointBatchSize: 200,
+    checkpoint: async (batch) => {
+      const partial = await archive.sync(batch.messages, {
+        excludedCategories,
+        touchedThreadIds,
+        filesCheckpoint: {
+          accountId: batch.accountId,
+          rootKeys: batch.rootKeys,
+          files: batch.files,
+        },
+      });
+      added += partial.added;
+      updated += partial.updated;
+      deleted += partial.deleted;
+      unchanged += partial.unchanged;
+      excluded += partial.excluded;
+      for (const [reason, count] of Object.entries(partial.excludedByReason)) {
+        excludedByReason[reason] = (excludedByReason[reason] ?? 0) + count;
+      }
+    },
+  });
+  if (messagesRead === 0 && failures.length > 0 && filesRead === snapshot.files.length) {
+    throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read: ${failures.slice(0, 3).map((failure) => failure.providerKey).join(", ")}`);
+  }
+  const final = await archive.sync([], { excludedCategories, touchedThreadIds, files: snapshot });
+  deleted += final.deleted;
+  return {
+    ...final,
+    added,
+    updated,
+    deleted,
+    unchanged,
+    excluded,
+    excludedByReason,
+    account: source.account,
+    files: snapshot.files.length,
+    filesRead,
+    duplicates,
+    failures,
+  };
+}
+
+async function syncSingleLocalClient(
+  archive: Archive,
+  clientId: LocalMailClientId,
+  paths: readonly string[],
+  options: SyncOptions,
+  excludedCategories: string[],
+): Promise<Record<string, unknown>> {
+  const account = options.account ?? clientId;
+  if (clientId === "mailspring") {
+    const dbPath = paths[0];
+    if (!dbPath) throw new Error("Mailspring database (edgehill.db) was not found");
+    const source = new MailspringSource({ dbPath, account, mailbox: options.mailbox });
+    const { messages, failures } = await source.collect();
+    if (messages.length === 0 && failures.length > 0) {
+      throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read`);
+    }
+    const report = await archive.sync(messages, { excludedCategories });
+    return { ...report, account: source.account, client: clientId, failures };
+  }
+  if (clientId === "em-client") {
+    const dbPath = paths[0];
+    if (!dbPath) throw new Error("eM Client database directory was not found");
+    const source = new EmClientSource({ dbPath, account, mailbox: options.mailbox });
+    const { messages, failures } = await source.collect();
+    if (messages.length === 0 && failures.length > 0) {
+      throw new Error(`source read failed for all ${failures.length} message(s); no messages could be read`);
+    }
+    const report = await archive.sync(messages, { excludedCategories });
+    return { ...report, account: source.account, client: clientId, failures };
+  }
+  if (clientId === "spark") {
+    if (paths.length === 0) throw new Error("Spark database (messages.sqlite) was not found");
+    const allMessages: MailMessage[] = [];
+    const allFailures: Array<{ providerKey: string; attempts: number; error: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const dbPath of paths) {
+      const source = new SparkSource({ dbPath, account, mailbox: options.mailbox });
+      const { messages, failures } = await source.collect();
+      allFailures.push(...failures);
+      for (const message of messages) {
+        const key = `${message.mailbox}\0${message.providerKey}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        allMessages.push(message);
+      }
+    }
+    if (allMessages.length === 0 && allFailures.length > 0) {
+      throw new Error(`source read failed for all ${allFailures.length} message(s); no messages could be read`);
+    }
+    const report = await archive.sync(allMessages, { excludedCategories });
+    return { ...report, account, client: clientId, failures: allFailures };
+  }
+  const source = new FilesSource({
+    paths: [...paths],
+    account,
+    mailbox: options.mailbox,
+    includeExtensionlessMbox: clientId === "thunderbird",
+    previous: (rootKey) => archive.sourceFileStates(rootKey, excludedCategories),
+  });
+  const report = await syncFilesStreamed(archive, source, excludedCategories);
+  return { ...report, client: clientId };
+}
+
+async function syncLocalClient(
+  archive: Archive,
+  options: SyncOptions,
+  excludedCategories: string[],
+): Promise<Record<string, unknown>> {
+  const detected = await detectLocalMailClients();
+  if (options.source === "auto") {
+    const readableClients = detected.clients.filter((client) => client.detected && client.readable && client.paths.length > 0);
+    if (readableClients.length === 0) {
+      const blocked = detected.clients.find((client) => client.permissionRequired === "full-disk-access");
+      if (blocked) throw new Error(`${blocked.name} requires macOS Full Disk Access to read ${blocked.paths[0]}`);
+      throw new Error("no readable local email client was detected");
+    }
+    let added = 0;
+    let updated = 0;
+    let deleted = 0;
+    let unchanged = 0;
+    let excluded = 0;
+    const syncedClients: string[] = [];
+    for (const client of readableClients) {
+      const partial = await syncSingleLocalClient(archive, client.id, client.paths, { ...options, account: client.id }, excludedCategories);
+      added += Number(partial.added ?? 0);
+      updated += Number(partial.updated ?? 0);
+      deleted += Number(partial.deleted ?? 0);
+      unchanged += Number(partial.unchanged ?? 0);
+      excluded += Number(partial.excluded ?? 0);
+      syncedClients.push(client.id);
+    }
+    return { added, updated, deleted, unchanged, excluded, clients: syncedClients };
+  }
+  const clientId = options.source as LocalMailClientId;
+  const info = detected.clients.find((client) => client.id === clientId);
+  const paths = options.path.length > 0 ? options.path : [...(info?.paths ?? [])];
+  if (paths.length === 0) {
+    if (info?.permissionRequired === "full-disk-access") {
+      throw new Error(`${info.name} requires macOS Full Disk Access`);
+    }
+    throw new Error(`${clientId} mail store was not found`);
+  }
+  if (options.path.length === 0 && info?.permissionRequired === "full-disk-access") {
+    throw new Error(`${info.name} requires macOS Full Disk Access to read ${paths[0]}`);
+  }
+  return syncSingleLocalClient(archive, clientId, paths, options, excludedCategories);
 }
