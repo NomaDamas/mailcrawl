@@ -134,7 +134,6 @@ export class HimalayaSource implements MailSource {
     args.push("--json", "message", "read", id, "--raw");
     const { stdout } = await this.run(args, 32 * 1024 * 1024, "message read", Math.max(1, Math.floor(this.readOptions.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS)));
     const payload = JSON.parse(stdout) as { message?: unknown; data?: unknown };
-    // Himalaya 2 answers `{ "message": "<MIME>" }`; Himalaya 3 answers `{ "data": "<base64 MIME>" }`.
     if (typeof payload.message === "string") return payload.message;
     if (typeof payload.data === "string") return Buffer.from(payload.data, "base64").toString("utf8");
     throw new Error("himalaya message read returned neither a raw message nor base64 data");
@@ -229,7 +228,6 @@ interface HimalayaEnvelope {
   uid?: string | number;
   "message-id"?: string;
   "in-reply-to"?: string[];
-  /** Himalaya 3 spells these in camelCase. */
   messageId?: string;
   inReplyTo?: string[];
   subject?: string;
@@ -247,7 +245,10 @@ interface HimalayaEnvelope {
 function address(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) return value.length ? address(value[0]) : "";
-  if (value && typeof value === "object" && "email" in value) return String(value.email);
+  if (value && typeof value === "object") {
+    if ("email" in value && typeof value.email === "string") return value.email;
+    if ("addr" in value && typeof value.addr === "string") return value.addr;
+  }
   return "";
 }
 
@@ -257,5 +258,27 @@ function addresses(value: unknown): string[] {
 }
 
 function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.map(String) : [];
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      result.push(item);
+      continue;
+    }
+    if (item && typeof item === "object") {
+      if ("iana" in item && typeof item.iana === "string" && item.iana.length > 0) {
+        result.push(item.iana);
+        continue;
+      }
+      if ("raw" in item && typeof item.raw === "string" && item.raw.length > 0) {
+        result.push(item.raw);
+        continue;
+      }
+      if ("name" in item && typeof item.name === "string" && item.name.length > 0) {
+        result.push(item.name);
+        continue;
+      }
+    }
+  }
+  return result;
 }

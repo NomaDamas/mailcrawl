@@ -24,7 +24,6 @@ const V2_ENVELOPE = {
   date: "2026-11-29T19:29:10+09:00",
 };
 
-/** Himalaya 3 names these fields in camelCase and hands the raw message back base64-encoded under `data`. */
 const V3_ENVELOPE = {
   id: "7",
   messageId: "real-id-1@example.test",
@@ -74,6 +73,21 @@ describe("Himalaya 3 message shape", () => {
     expect(message.rawMime).toBe(MIME);
     expect(message.messageId).toBe("real-id-1@example.test");
     expect(message.inReplyTo).toBe("parent@example.test");
+  });
+
+  it("reads Himalaya 3 object flags without stringifying them to [object Object]", async () => {
+    const withFlags = { ...V3_ENVELOPE, flags: [{ raw: "\\Seen", iana: "seen" }, { raw: "\\Flagged", iana: "flagged" }] };
+    const message = await readOne(withFlags, JSON.stringify({ data: Buffer.from(MIME).toString("base64") }));
+    expect(message.flags).toEqual(["seen", "flagged"]);
+  });
+
+  it("reads sender and recipient addresses from both v3 email and v2 addr shapes", async () => {
+    const v3 = await readOne(V3_ENVELOPE, JSON.stringify({ data: Buffer.from(MIME).toString("base64") }));
+    expect(v3.from).toBe("ann@example.test");
+    expect(v3.to).toEqual(["bob@example.test"]);
+    const v2 = await readOne(V2_ENVELOPE, JSON.stringify({ message: MIME }));
+    expect(v2.from).toBe("ann@example.test");
+    expect(v2.to).toEqual(["bob@example.test"]);
   });
 
   it("does not mistake a JSON reply with neither field for a message: it fails loudly instead of indexing JSON as mail", async () => {
