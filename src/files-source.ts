@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import type { FilesSnapshot, MailMessage, SourceFileSnapshot, SourceFileState, SourceReadFailure, SourceReadResult, UnlistedPath } from "./types.js";
@@ -8,49 +8,165 @@ import type { MailSource } from "./source.js";
 import { parsedAttachments } from "./normalize.js";
 import { makeId } from "./util.js";
 
-/** Messages (one `.eml` file, or one entry of an mbox) larger than this are reported and skipped. */
 export const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 
-/** Body text beyond this many characters is truncated before indexing. */
 export const MAX_BODY_CHARS = 1_000_000;
 
-const MAIL_KIND_BY_EXTENSION: Record<string, "eml" | "mbox"> = { ".eml": "eml", ".mbox": "mbox", ".mbx": "mbox" };
+const MAIL_KIND_BY_EXTENSION: Record<string, "eml" | "emlx" | "mbox"> = {
+  ".eml": "eml",
+  ".emlx": "emlx",
+  ".mbox": "mbox",
+  ".mbx": "mbox",
+};
 
-/**
- * `.eml` → eml; `.mbox`/`.mbx` → mbox; and the extensionless `mbox` file inside
- * an Apple Mail export bundle (`Inbox.mbox/mbox`) → mbox.
- */
-function mailKind(path: string): "eml" | "mbox" | undefined {
+const IGNORED_EXTENSIONLESS_NAMES = new Set([
+  "msgfilterrules.dat",
+  "popstate.dat",
+  "filterlog.html",
+  "folderCache.json",
+  "panacea.dat",
+  "virtualFolders.dat",
+  "mailViews.dat",
+]);
+
+function mailKind(path: string): "eml" | "emlx" | "mbox" | undefined {
+  const lowerName = basename(path).toLowerCase();
+  if (lowerName.endsWith(".partial.emlx")) return "emlx";
   const extension = extname(path).toLowerCase();
   if (Object.hasOwn(MAIL_KIND_BY_EXTENSION, extension)) return MAIL_KIND_BY_EXTENSION[extension];
   return basename(path) === "mbox" && extname(dirname(path)).toLowerCase() === ".mbox" ? "mbox" : undefined;
 }
 
+const IGNORED_THUNDERBIRD_EXTENSIONS = new Set([
+  ".msf",
+  ".dat",
+  ".json",
+  ".html",
+  ".htm",
+  ".sqlite",
+  ".db",
+  ".wal",
+  ".shm",
+  ".plist",
+  ".xml",
+  ".log",
+  ".txt",
+  ".ini",
+  ".rdf",
+  ".sbd",
+  ".wdseml",
+  ".mozmsgs",
+  ".tmp",
+  ".bak",
+  ".css",
+  ".js",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".pdf",
+  ".zip",
+  ".gz",
+]);
+
+async function isExtensionlessMboxFile(path: string, size: number): Promise<boolean> {
+  if (size <= 0) return false;
+  const name = basename(path);
+  if (name.startsWith(".") || IGNORED_EXTENSIONLESS_NAMES.has(name.toLowerCase())) return false;
+  const ext = extname(name).toLowerCase();
+  if (ext !== "" && IGNORED_THUNDERBIRD_EXTENSIONS.has(ext)) return false;
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const sample = Buffer.alloc(Math.min(256, size));
+    const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
+    let view = sample.subarray(0, bytesRead);
+    if (view.subarray(0, 3).equals(UTF8_BOM)) view = view.subarray(3);
+    let offset = 0;
+    while (offset < view.length && (view[offset] === CR || view[offset] === LF || view[offset] === 0x20 || view[offset] === 0x09)) {
+      offset += 1;
+    }
+    return view.subarray(offset, offset + 5).equals(FROM_PREFIX);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export function extractEmlxRaw(raw: Buffer): Buffer {
+  const newline = raw.indexOf(LF);
+  if (newline !== -1) {
+    const firstLine = raw.subarray(0, newline).toString("ascii").trim();
+    if (/^\d+$/u.test(firstLine)) {
+      const byteLength = Number(firstLine);
+      const bodyStart = newline + 1;
+      if (byteLength > 0 && bodyStart + byteLength <= raw.length) {
+        return raw.subarray(bodyStart, bodyStart + byteLength);
+      }
+      if (bodyStart < raw.length) {
+        const rest = raw.subarray(bodyStart);
+        const xmlIndex = rest.indexOf(XML_DECL);
+        return xmlIndex > 0 ? rest.subarray(0, xmlIndex) : rest;
+      }
+    }
+  }
+  const xmlIndex = raw.indexOf(XML_DECL);
+  return xmlIndex > 0 ? raw.subarray(0, xmlIndex) : raw;
+}
+
+function maildirMailboxName(filePath: string): string {
+  const folderName = basename(dirname(dirname(filePath))).normalize("NFC");
+  if (folderName.startsWith(".")) {
+    const cleaned = folderName.replace(/^\.+/u, "").replace(/\.+/gu, "/").trim();
+    if (cleaned.length > 0) return cleaned;
+  }
+  if (/^maildir$/iu.test(folderName)) return "INBOX";
+  return folderName || "INBOX";
+}
+
+function appleMailMailboxName(filePath: string): string {
+  let cursor = dirname(filePath);
+  for (let depth = 0; depth < 12; depth += 1) {
+    const current = basename(cursor);
+    if (current.toLowerCase().endsWith(".mbox")) {
+      const stripped = current.slice(0, -5).normalize("NFC");
+      if (stripped.length > 0) return stripped;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return (basename(dirname(filePath)) || "INBOX").normalize("NFC");
+}
+
+export interface FilesCheckpointBatch {
+  accountId: string;
+  rootKeys: string[];
+  messages: MailMessage[];
+  files: SourceFileSnapshot[];
+}
+
+export interface FilesCollectOptions {
+  checkpoint?: (batch: FilesCheckpointBatch) => Promise<void>;
+  checkpointBatchSize?: number;
+}
+
 export interface FilesReadResult extends SourceReadResult {
   snapshot: FilesSnapshot;
-  /** Path-opaque labels of messages skipped because an earlier file in this sync supplied the same provider key. */
   duplicates: string[];
+  filesRead: number;
+  messagesRead: number;
 }
 
 export interface FilesSourceOptions {
   paths: string[];
   account?: string;
-  /** Overrides the per-file mailbox (mbox file stem, or the directory holding an `.eml`). */
   mailbox?: string;
-  /** Stored state for files under a root, keyed by root-relative path; unchanged files are not re-read. */
+  includeExtensionlessMbox?: boolean;
   previous?: (rootKey: string) => Map<string, SourceFileState>;
 }
 
-/**
- * Reads `.eml` files and `.mbox`/`.mbx` archives (including Apple Mail
- * `X.mbox/mbox` bundles) from disk.
- *
- * Provider identity is the `Message-ID` header, or the SHA-256 of the raw
- * message bytes when the header is missing, so a re-sync of unchanged mail is
- * a no-op and an mbox append adds exactly the appended message. Diagnostics
- * name files relative to the `--path` root (`<root name>/<relative path>`),
- * never by absolute path.
- */
 export class FilesSource implements MailSource {
   readonly account: string;
 
@@ -60,7 +176,7 @@ export class FilesSource implements MailSource {
     this.account = options.account ?? (basename(first, extname(first)) || "files");
   }
 
-  async collect(): Promise<FilesReadResult> {
+  async collect(collectOptions?: FilesCollectOptions): Promise<FilesReadResult> {
     const messages: MailMessage[] = [];
     const failures: SourceReadFailure[] = [];
     const duplicates: string[] = [];
@@ -68,14 +184,27 @@ export class FilesSource implements MailSource {
     const rootKeys: string[] = [];
     const unlisted: UnlistedPath[] = [];
     const seen = new Set<string>();
+    const checkpoint = collectOptions?.checkpoint;
+    const batchSize = Math.max(1, collectOptions?.checkpointBatchSize ?? 200);
+    const pendingMessages: MailMessage[] = [];
+    const pendingFiles: SourceFileSnapshot[] = [];
+    let filesRead = 0;
+    let messagesRead = 0;
+    const flushBatch = async (): Promise<void> => {
+      if (!checkpoint || (pendingMessages.length === 0 && pendingFiles.length === 0)) return;
+      await checkpoint({
+        accountId: this.account,
+        rootKeys: [...rootKeys],
+        messages: pendingMessages.splice(0),
+        files: pendingFiles.splice(0),
+      });
+    };
     for (const input of this.options.paths) {
       const root = await resolveRoot(input);
-      // The mailbox override is part of the root identity: re-running with a
-      // different --mailbox must re-read files instead of trusting stale state.
       const rootKey = makeId(this.account, this.options.mailbox ?? "", root.path);
       rootKeys.push(rootKey);
       const previous = this.options.previous?.(rootKey) ?? new Map<string, SourceFileState>();
-      const listing = await listMailFiles(root);
+      const listing = await listMailFiles(root, this.options.includeExtensionlessMbox === true);
       for (const failure of listing.failures) {
         unlisted.push({ rootKey, relPath: failure.relPath });
         failures.push({ providerKey: failure.label, attempts: 1, error: failure.error });
@@ -89,21 +218,25 @@ export class FilesSource implements MailSource {
           failures: changed ? [] : stored.failures, failedEntries: changed ? [] : stored.failedEntries,
         };
         const knownFailures = new Set(stored?.failedEntries ?? []);
-        files.push(snapshot);
         if (!changed) {
+          files.push(snapshot);
           failures.push(...stored.failures);
           continue;
         }
-        // mbox: file stem, or the bundle stem for Apple Mail `Inbox.mbox/mbox`; eml: holding directory.
+        filesRead += 1;
         const mboxPath = basename(file.path) === "mbox" ? dirname(file.path) : file.path;
-        const mailbox = this.options.mailbox
-          ?? (file.kind === "eml" ? basename(dirname(file.path)) : basename(mboxPath, extname(mboxPath)) || "files");
+        const mailbox = (
+          this.options.mailbox
+          ?? (file.kind === "emlx"
+            ? appleMailMailboxName(file.path)
+            : file.kind === "maildir"
+              ? maildirMailboxName(file.path)
+              : file.kind === "eml"
+                ? basename(dirname(file.path))
+                : basename(mboxPath, extname(mboxPath)) || "files")
+        ).normalize("NFC");
         const accept = (entry: ReadEntry): void => {
           if ("error" in entry) {
-            // A malformed .eml holds no other message, so its previous message is
-            // released. A newly failing mbox entry may be a previously indexed
-            // message, so that read removes nothing; an entry that failed last
-            // time with the same bytes keeps the read authoritative.
             if (entry.unreadable) snapshot.status = "unreadable";
             else if (entry.entryKey && !knownFailures.has(entry.entryKey) && snapshot.status === "complete") snapshot.status = "partial";
             if (entry.entryKey) snapshot.failedEntries.push(entry.entryKey);
@@ -112,8 +245,6 @@ export class FilesSource implements MailSource {
             failures.push(failure);
             return;
           }
-          // Every file that holds a message is attributed, duplicates included,
-          // so the message survives until the last file holding it disappears.
           snapshot.messages.push({ mailbox, providerKey: entry.message.providerKey });
           const scoped = `${mailbox}\0${entry.message.providerKey}`;
           if (seen.has(scoped)) {
@@ -121,17 +252,38 @@ export class FilesSource implements MailSource {
             return;
           }
           seen.add(scoped);
-          messages.push({ ...entry.message, accountId: this.account, mailbox });
+          messagesRead += 1;
+          const record: MailMessage = { ...entry.message, accountId: this.account, mailbox };
+          if (checkpoint) pendingMessages.push(record);
+          else messages.push(record);
         };
-        if (file.kind === "eml") await readEml(file, accept);
+        if (file.kind === "eml" || file.kind === "maildir") await readEml(file, accept, false);
+        else if (file.kind === "emlx") await readEml(file, accept, true);
         else await readMbox(file, accept);
+        if (checkpoint) {
+          pendingFiles.push(snapshot);
+          files.push({
+            rootKey: snapshot.rootKey,
+            relPath: snapshot.relPath,
+            size: snapshot.size,
+            mtimeMs: snapshot.mtimeMs,
+            changed: false,
+            status: snapshot.status,
+            messages: [],
+            failures: snapshot.failures,
+            failedEntries: snapshot.failedEntries,
+          });
+          if (pendingMessages.length >= batchSize || pendingFiles.length >= batchSize) {
+            await flushBatch();
+          }
+        } else {
+          files.push(snapshot);
+        }
       }
     }
-    // A derived account (the first --path name) may collide across unrelated
-    // exports (`personal/Takeout`, `work/Takeout`), so only an explicit
-    // --account makes the sync authoritative over the account's other roots.
+    await flushBatch();
     const snapshot = { accountId: this.account, authoritative: this.options.account !== undefined, rootKeys, files, unlisted };
-    return { messages, failures, unchanged: 0, duplicates, snapshot };
+    return { messages, failures, unchanged: 0, duplicates, snapshot, filesRead, messagesRead };
   }
 
   async list(): Promise<MailMessage[]> {
@@ -144,15 +296,18 @@ export class FilesSource implements MailSource {
 interface MailFile {
   path: string;
   relPath: string;
-  /** `<root name>/<relative path>`: the only file name that appears in diagnostics. */
   label: string;
-  kind: "eml" | "mbox";
+  kind: "eml" | "emlx" | "mbox" | "maildir";
   size: number;
   mtimeMs: number;
 }
 
+interface WalkEntry {
+  path: string;
+  kind?: "maildir";
+}
+
 type ParsedEntry = Omit<MailMessage, "accountId" | "mailbox">;
-/** `entryKey` identifies a failed mbox entry by content, so the same broken entry is recognized on the next read. */
 type ReadEntry = { label: string; message: ParsedEntry } | { label: string; error: string; unreadable?: boolean; entryKey?: string };
 
 async function resolveRoot(input: string): Promise<{ path: string; name: string; isFile: boolean }> {
@@ -171,8 +326,10 @@ interface ListingFailure {
   error: string;
 }
 
-/** Lists mail files under a root. A directory or file that cannot be listed or stat'ed is reported, never fatal. */
-async function listMailFiles(root: { path: string; name: string; isFile: boolean }): Promise<{ files: MailFile[]; failures: ListingFailure[] }> {
+async function listMailFiles(
+  root: { path: string; name: string; isFile: boolean },
+  includeExtensionlessMbox = false,
+): Promise<{ files: MailFile[]; failures: ListingFailure[] }> {
   const failures: ListingFailure[] = [];
   const relOf = (path: string): string => root.isFile ? basename(path) : relative(root.path, path).split(sep).join("/");
   const labelOf = (relPath: string): string => root.isFile ? relPath : relPath ? `${root.name}/${relPath}` : root.name;
@@ -180,17 +337,29 @@ async function listMailFiles(root: { path: string; name: string; isFile: boolean
     const relPath = relOf(path);
     failures.push({ relPath, label: labelOf(relPath), error: `${what} cannot be read (${errorCode(error)})` });
   };
-  const paths = root.isFile ? [root.path] : await walk(root.path, (path, error) => fail(path, "directory", error));
+  const walked: WalkEntry[] = root.isFile ? [{ path: root.path }] : await walkRoot(root.path, (path, error) => fail(path, "directory", error));
   const files: MailFile[] = [];
-  for (const path of paths) {
-    const kind = mailKind(path);
-    if (!kind) continue;
+  for (const entry of walked) {
+    const { path } = entry;
+    let kind: MailFile["kind"] | undefined = entry.kind ?? mailKind(path);
     let info;
-    try {
-      info = await stat(path);
-    } catch (error) {
-      fail(path, "file", error);
-      continue;
+    if (!kind) {
+      if (!includeExtensionlessMbox) continue;
+      try {
+        info = await stat(path);
+      } catch (error) {
+        fail(path, "file", error);
+        continue;
+      }
+      if (!(await isExtensionlessMboxFile(path, info.size))) continue;
+      kind = "mbox";
+    } else {
+      try {
+        info = await stat(path);
+      } catch (error) {
+        fail(path, "file", error);
+        continue;
+      }
     }
     const relPath = relOf(path);
     files.push({ path, relPath, label: labelOf(relPath), kind, size: info.size, mtimeMs: info.mtimeMs });
@@ -198,8 +367,7 @@ async function listMailFiles(root: { path: string; name: string; isFile: boolean
   return { files, failures };
 }
 
-/** Recursively lists regular files (following file symlinks, never directory symlinks), sorted for deterministic duplicate resolution. */
-async function walk(directory: string, onError: (path: string, error: unknown) => void): Promise<string[]> {
+async function readMaildirLeaf(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
   let entries;
   try {
     entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
@@ -207,17 +375,56 @@ async function walk(directory: string, onError: (path: string, error: unknown) =
     onError(directory, error);
     return [];
   }
-  const output: string[] = [];
+  const output: WalkEntry[] = [];
   for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) output.push(...await walk(path, onError));
-    else if (entry.isFile()) output.push(path);
-    else if (entry.isSymbolicLink() && mailKind(path) && (await stat(path).catch(() => undefined))?.isFile()) output.push(path);
+    if (entry.isFile()) output.push({ path, kind: "maildir" });
+    else if (entry.isSymbolicLink() && (await stat(path).catch(() => undefined))?.isFile()) output.push({ path, kind: "maildir" });
   }
   return output;
 }
 
-async function readEml(file: MailFile, accept: (entry: ReadEntry) => void): Promise<void> {
+async function walkRoot(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
+  const leafName = basename(directory);
+  if (leafName === "cur" || leafName === "new") {
+    const parentEntries = await readdir(dirname(directory), { withFileTypes: true }).catch(() => []);
+    const siblingDirs = new Set(parentEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+    if (siblingDirs.has("cur") && (siblingDirs.has("new") || siblingDirs.has("tmp"))) {
+      return readMaildirLeaf(directory, onError);
+    }
+  }
+  return walk(directory, onError);
+}
+
+async function walk(directory: string, onError: (path: string, error: unknown) => void): Promise<WalkEntry[]> {
+  let entries;
+  try {
+    entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (error) {
+    onError(directory, error);
+    return [];
+  }
+  const dirNames = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+  const isMaildir = dirNames.has("cur") && (dirNames.has("new") || dirNames.has("tmp"));
+  const output: WalkEntry[] = [];
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (isMaildir && entry.isDirectory()) {
+      if (entry.name === "tmp") continue;
+      if (entry.name === "cur" || entry.name === "new") {
+        output.push(...await readMaildirLeaf(path, onError));
+        continue;
+      }
+    }
+    if (entry.isDirectory()) output.push(...await walk(path, onError));
+    else if (entry.isFile()) output.push({ path });
+    else if (entry.isSymbolicLink() && mailKind(path) && (await stat(path).catch(() => undefined))?.isFile()) output.push({ path });
+  }
+  return output;
+}
+
+async function readEml(file: MailFile, accept: (entry: ReadEntry) => void, isEmlx: boolean): Promise<void> {
   if (file.size > MAX_MESSAGE_BYTES) {
     accept({ label: file.label, error: `message exceeds ${MAX_MESSAGE_BYTES} bytes` });
     return;
@@ -229,14 +436,9 @@ async function readEml(file: MailFile, accept: (entry: ReadEntry) => void): Prom
     accept({ label: file.label, error: `file cannot be read (${errorCode(error)})`, unreadable: true });
     return;
   }
-  accept(await parseEntry(file.label, raw));
+  accept(await parseEntry(file.label, isEmlx ? extractEmlxRaw(raw) : raw));
 }
 
-/**
- * Streams an mbox (mboxo or mboxrd). A message starts at a `From ` line at the
- * start of the file or after a blank line; `>From ` quoting is undone by one
- * level (mboxrd), which is also correct for mboxo's single-level escaping.
- */
 async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Promise<void> {
   let ordinal = 0;
   let current: { lines: Buffer[]; bytes: number; envelope: string; oversize: boolean } | undefined;
@@ -253,7 +455,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
       return;
     }
     let raw = Buffer.concat(message.lines, message.bytes);
-    // The blank line before the next separator belongs to the mbox framing.
     if (raw.subarray(-4).equals(CRLF_CRLF)) raw = raw.subarray(0, -2);
     else if (raw.subarray(-2).equals(LF_LF)) raw = raw.subarray(0, -1);
     const entry = await parseEntry(label, raw, envelopeDate(message.envelope));
@@ -261,7 +462,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
   };
 
   const onLine = async (line: Buffer): Promise<void> => {
-    // An editor-added UTF-8 BOM before the first separator is not content.
     if (ordinal === 0 && !current && line.subarray(0, 3).equals(UTF8_BOM)) line = line.subarray(3);
     const isSeparator = previousBlank && line.subarray(0, 5).equals(FROM_PREFIX);
     previousBlank = line.length === 1 ? line[0] === LF : line.length === 2 && line[0] === CR && line[1] === LF;
@@ -299,7 +499,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
       if (notMbox) break;
       carry = start < buffer.length ? Buffer.from(buffer.subarray(start)) : undefined;
       if (carry && carry.length > MAX_MESSAGE_BYTES) {
-        // A single line longer than the message cap: count it toward the current message without buffering it.
         if (current) {
           current.oversize = true;
           current.lines = [];
@@ -314,8 +513,6 @@ async function readMbox(file: MailFile, accept: (entry: ReadEntry) => void): Pro
     return;
   }
   if (notMbox) {
-    // Unreadable, not complete: an indexed mbox whose head gained stray bytes
-    // must keep its messages instead of releasing all of them.
     accept({ label: file.label, error: "not an mbox file: content before the first From_ separator", unreadable: true });
     return;
   }
@@ -331,7 +528,6 @@ async function parseEntry(label: string, raw: Buffer, fallbackDate?: string): Pr
   }
   if (!parsed.headers || parsed.headers.size === 0) return { label, error: "message has no parseable headers" };
   const header = parsed.messageId?.trim();
-  // `Message-ID: <>` is not an identity; distinct messages carrying it must not collapse into one.
   const messageId = header && header !== "<>" ? header : undefined;
   return {
     label,
@@ -359,11 +555,6 @@ function headerDate(parsed: ParsedMail): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-/**
- * `From sender@example.com Mon Jan  1 00:00:00 2024` → ISO date. The From_
- * line carries an asctime date in UTC; without an explicit zone it must not be
- * read in the host's local time zone.
- */
 function envelopeDate(envelope: string): string | undefined {
   const rest = envelope.split(/\s+/).slice(2).join(" ");
   if (!rest) return undefined;
@@ -377,11 +568,6 @@ function addresses(value: AddressObject | AddressObject[] | undefined): string[]
     .filter(Boolean);
 }
 
-/**
- * Gmail Takeout writes `X-Gmail-Labels: Inbox,Category Promotions,"a, b"`.
- * Category labels are mapped to the Gmail API form (`CATEGORY_PROMOTIONS`) so
- * the default spam/promotions exclusion applies as it does for live Gmail.
- */
 function gmailLabels(value: unknown): string[] {
   if (typeof value !== "string" || !value.trim()) return [];
   const labels = [...value.matchAll(/"((?:[^"\\]|\\.)*)"|([^,]+)/g)]
@@ -407,3 +593,4 @@ const FROM_PREFIX = Buffer.from("From ");
 const LF_LF = Buffer.from("\n\n");
 const CRLF_CRLF = Buffer.from("\r\n\r\n");
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const XML_DECL = Buffer.from("<?xml");

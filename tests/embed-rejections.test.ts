@@ -6,8 +6,6 @@ import { Archive } from "../src/archive.js";
 import { EmbedderRequestError } from "../src/embedding.js";
 import type { EmbedderConfig, MailMessage } from "../src/types.js";
 
-// A recording embedder that rejects every request carrying a marked text with
-// an HTTP rejection — one over-context chunk failing a whole provider request.
 const recorder = vi.hoisted(() => ({
   rejectMarked: true,
   crash: false,

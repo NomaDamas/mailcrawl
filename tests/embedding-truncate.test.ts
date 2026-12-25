@@ -13,7 +13,6 @@ afterEach(async () => {
   }
 });
 
-/** Serves `reply(body)` for every POST and records each request body. */
 async function serve(reply: (body: RequestBody) => unknown): Promise<{ url: string; bodies: RequestBody[] }> {
   const bodies: RequestBody[] = [];
   const server = createServer(async (request, response) => {

@@ -1,27 +1,14 @@
-/**
- * Embedding providers (issue #39).
- *
- * Default: an in-process native embedder (`native:Qwen/Qwen3-Embedding-0.6B`,
- * 1024-d) running on ONNX Runtime's native binding — WebGPU (Metal on Apple
- * Silicon) with CPU fallback, batched, no HTTP sidecar — matching the MinSync
- * native profile. EmbeddingGemma remains as the `legacy-onnx` opt-in profile
- * and `loopback-http` stays as the #31 opt-in override. `tei` and `openai`
- * (#43) talk to standard embedding servers such as TEI or any
- * OpenAI-compatible endpoint.
- */
+import { readdirSync, readFileSync, type Dirent } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
-import type { EmbedderConfig, EmbedderIdentity, LegacyOnnxConfig, LoopbackHttpConfig, NativeDtype, NativeEmbedderConfig, ServerEmbedderConfig } from "./types.js";
+import type { EmbedderConfig, EmbedderIdentity, InlEmbedderConfig, LegacyOnnxConfig, LoopbackHttpConfig, NativeDtype, NativeEmbedderConfig, ServerEmbedderConfig } from "./types.js";
 
 export interface Embedder {
   embedDocuments(texts: string[]): Promise<number[][]>;
   embedQuery(query: string): Promise<number[]>;
 }
 
-/**
- * The embed provider rejected a request (its HTTP status, not a local crash).
- * Callers can isolate a rejection — one over-context chunk — and keep going;
- * anything else is a crash and must propagate so a later run resumes.
- */
 export class EmbedderRequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
@@ -29,9 +16,7 @@ export class EmbedderRequestError extends Error {
   }
 }
 
-/** Registry of native embedding models (MinSync-aligned ids). */
 interface NativeModelProfile {
-  /** Hugging Face repo containing the ONNX export. */
   repo: string;
   dimension: number;
   pooling: "mean" | "last_token";
@@ -48,6 +33,7 @@ const NATIVE_MODELS: Record<string, NativeModelProfile> = {
 export const DEFAULT_NATIVE_MODEL = "Qwen/Qwen3-Embedding-0.6B";
 export const DEFAULT_NATIVE_BATCH_SIZE = 4;
 export const RUNTIME_BUILD_NATIVE = "mailcrawl-native";
+export const RUNTIME_BUILD_INL = "mailcrawl-inl-daemon";
 export const RUNTIME_BUILD_LEGACY = "mailcrawl-legacy-onnx";
 export const RUNTIME_BUILD_LOOPBACK = "mailcrawl-loopback-http";
 export const RUNTIME_BUILD_TEI = "mailcrawl-tei";
@@ -84,13 +70,97 @@ export function defaultNativeConfig(overrides: Partial<Omit<NativeEmbedderConfig
   };
 }
 
-/**
- * In-process native embedder. Loads the ONNX model through the native
- * onnxruntime-node binding (no HTTP sidecar), resolving `device: "auto"` to
- * WebGPU first — Metal-backed on Apple Silicon — and falling back to CPU on
- * failure. `embedDocuments` always chunks its input by `batchSize` so no
- * caller can hand the runtime an unbounded batch (issue #37).
- */
+export function defaultInlConfig(overrides: Partial<Omit<InlEmbedderConfig, "provider">> = {}): InlEmbedderConfig {
+  return { provider: "inl", model: overrides.model ?? DEFAULT_NATIVE_MODEL, ...overrides };
+}
+
+export interface InlDaemon {
+  host: string;
+  port: number;
+  url: string;
+  modelId: string;
+  dimension: number;
+}
+
+export const INL_HEALTH_TIMEOUT_MS = 2000;
+
+export function inlCacheRoot(): string {
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) return join(localAppData, "im-not-llm");
+  }
+  return join(homedir(), ".cache", "im-not-llm");
+}
+
+function isLoopbackHost(host: string): boolean {
+  const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
+  return bare === "127.0.0.1" || bare === "::1" || bare === "localhost";
+}
+
+function formatHost(host: string): string {
+  const bare = host.replace(/^\[|\]$/g, "");
+  return bare.includes(":") ? `[${bare}]` : bare;
+}
+
+interface InlHealth {
+  status?: unknown;
+  kind?: unknown;
+  model_id?: unknown;
+  dimension?: unknown;
+}
+
+function readTextFile(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchHealth(host: string, port: number, timeoutMs: number): Promise<InlHealth | undefined> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`http://${formatHost(host)}:${port}/health`, { signal: controller.signal });
+    if (!response.ok) return undefined;
+    return await response.json() as InlHealth;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function discoverInlDaemon(options: { model?: string; kind?: string; serveRoot?: string; timeoutMs?: number } = {}): Promise<InlDaemon | undefined> {
+  const serveRoot = options.serveRoot ?? join(inlCacheRoot(), "serve");
+  const wantedModel = (options.model ?? DEFAULT_NATIVE_MODEL).toLowerCase();
+  const wantedKind = options.kind ?? "dense";
+  const timeoutMs = options.timeoutMs ?? INL_HEALTH_TIMEOUT_MS;
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(serveRoot, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(serveRoot, entry.name);
+    const host = readTextFile(join(dir, "host")) ?? "127.0.0.1";
+    const port = Number(readTextFile(join(dir, "port")));
+    if (!Number.isInteger(port) || port <= 0) continue;
+    if (!isLoopbackHost(host)) continue;
+    const health = await fetchHealth(host, port, timeoutMs);
+    if (!health || health.status !== "ok") continue;
+    const kind = typeof health.kind === "string" ? health.kind : "dense";
+    if (kind !== wantedKind) continue;
+    if (typeof health.model_id !== "string" || health.model_id.toLowerCase() !== wantedModel) continue;
+    const dimension = Number(health.dimension);
+    if (!Number.isInteger(dimension) || dimension <= 0) continue;
+    return { host, port, url: `http://${formatHost(host)}:${port}`, modelId: health.model_id, dimension };
+  }
+  return undefined;
+}
+
 class NativeEmbedder implements Embedder {
   private model?: FeatureExtractionPipeline;
   private modelDevice?: "webgpu" | "cpu";
@@ -102,7 +172,6 @@ class NativeEmbedder implements Embedder {
     return new NativeEmbedder(config, nativeModelProfile(config.model));
   }
 
-  /** Device actually in use after the model loaded ("webgpu" | "cpu"), for diagnostics. */
   get resolvedDevice(): "webgpu" | "cpu" | undefined {
     return this.modelDevice;
   }
@@ -161,7 +230,6 @@ class NativeEmbedder implements Embedder {
   }
 }
 
-/** Legacy opt-in profile: EmbeddingGemma via Transformers.js on CPU (pre-#39 default). */
 class EmbeddingGemma implements Embedder {
   private constructor(private readonly model: FeatureExtractionPipeline) {}
 
@@ -234,10 +302,6 @@ class LoopbackHttpEmbedder implements Embedder {
   }
 }
 
-/**
- * Loopback http URLs are always accepted. Anything else needs the explicit
- * `allowRemote` opt-in and https, because message text leaves the machine.
- */
 function validateEmbeddingUrl(rawUrl: string, allowRemote: boolean): URL {
   const url = new URL(rawUrl);
   const hostname = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
@@ -247,10 +311,8 @@ function validateEmbeddingUrl(rawUrl: string, allowRemote: boolean): URL {
   return url;
 }
 
-/** Texts per HTTP request when the caller sets no `batchSize`. */
 const SERVER_REQUEST_CAP = 32;
 
-/** TEI (`/embed`) and OpenAI-compatible (`/v1/embeddings`) embedding servers. */
 class ServerEmbedder implements Embedder {
   private readonly endpoint: string;
   private readonly apiKey?: string;
@@ -273,9 +335,27 @@ class ServerEmbedder implements Embedder {
     const prefixed = texts.map((text) => (this.config.passagePrefix ?? "") + text);
     const vectors: number[][] = [];
     for (let start = 0; start < prefixed.length; start += this.cap) {
-      vectors.push(...await this.request(prefixed.slice(start, start + this.cap)));
+      vectors.push(...await this.requestFitting(prefixed.slice(start, start + this.cap)));
     }
     return vectors;
+  }
+
+  private async requestFitting(texts: string[]): Promise<number[][]> {
+    try {
+      return await this.request(texts);
+    } catch (error) {
+      if (!(error instanceof EmbedderRequestError) || error.status !== 413) throw error;
+      if (texts.length > 1) {
+        const middle = Math.ceil(texts.length / 2);
+        return [...await this.requestFitting(texts.slice(0, middle)), ...await this.requestFitting(texts.slice(middle))];
+      }
+      const text = texts[0] ?? "";
+      if (text.length < 2) throw error;
+      const cut = splitAtWhitespace(text);
+      const first = await this.requestFitting([text.slice(0, cut)]);
+      const second = await this.requestFitting([text.slice(cut)]);
+      return [meanUnitVector(first[0]!, cut, second[0]!, text.length - cut)];
+    }
   }
 
   async embedQuery(query: string): Promise<number[]> {
@@ -291,7 +371,6 @@ class ServerEmbedder implements Embedder {
       const truncate = this.config.truncate ? { truncate: true } : {};
       const body = this.config.provider === "tei" ? { inputs: texts, ...truncate } : { model: this.config.model, input: texts, ...truncate };
       const response = await fetch(this.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
-      // Status only: response bodies may echo credentials.
       if (!response.ok) throw new EmbedderRequestError(response.status, `embedding provider returned HTTP ${response.status}`);
       const payload: unknown = await response.json();
       return this.config.provider === "tei"
@@ -303,11 +382,26 @@ class ServerEmbedder implements Embedder {
   }
 }
 
+function splitAtWhitespace(text: string): number {
+  const middle = Math.floor(text.length / 2);
+  const after = text.indexOf(" ", middle);
+  const before = text.lastIndexOf(" ", middle);
+  const candidates = [after, before].filter((index) => index > 0 && index < text.length - 1);
+  if (!candidates.length) return middle;
+  const nearest = candidates.reduce((best, index) => (Math.abs(index - middle) < Math.abs(best - middle) ? index : best));
+  return nearest + 1;
+}
+
+function meanUnitVector(first: number[], firstLength: number, second: number[], secondLength: number): number[] {
+  const mixed = first.map((value, index) => value * firstLength + second[index]! * secondLength);
+  const norm = Math.hypot(...mixed) || 1;
+  return mixed.map((value) => value / norm);
+}
+
 function isVector(value: unknown, dimension: number): value is number[] {
   return Array.isArray(value) && value.length === dimension && value.every((entry) => typeof entry === "number");
 }
 
-/** TEI answers `[[...], ...]`, one vector per input. */
 function teiVectors(payload: unknown, count: number, dimension: number): number[][] {
   if (!Array.isArray(payload) || payload.length !== count) throw new Error("embedding provider returned invalid embeddings");
   const items: unknown[] = payload;
@@ -319,7 +413,6 @@ function teiVectors(payload: unknown, count: number, dimension: number): number[
   return vectors;
 }
 
-/** OpenAI answers `{ data: [{ index, embedding }] }`; order is restored by `index`. */
 function openaiVectors(payload: unknown, count: number, dimension: number): number[][] {
   const data = typeof payload === "object" && payload !== null && "data" in payload ? payload.data : undefined;
   if (!Array.isArray(data) || data.length !== count) throw new Error("embedding provider returned invalid embeddings");
@@ -339,21 +432,63 @@ function openaiVectors(payload: unknown, count: number, dimension: number): numb
   return ordered;
 }
 
+const INL_DAEMON_HINT = "start one with `inl serve` (dense Qwen/Qwen3-Embedding-0.6B; weights under ~/.cache/im-not-llm/models)";
+
+function inlServerConfig(source: InlEmbedderConfig, daemon: InlDaemon): ServerEmbedderConfig {
+  return {
+    provider: "openai",
+    url: daemon.url,
+    model: source.model,
+    dimension: daemon.dimension,
+    queryPrefix: source.queryPrefix,
+    passagePrefix: source.passagePrefix,
+    timeoutMs: source.timeoutMs,
+    batchSize: source.batchSize,
+  };
+}
+
+async function createInlEmbedder(config: InlEmbedderConfig): Promise<Embedder> {
+  const daemon = await discoverInlDaemon({ model: config.model });
+  if (!daemon) throw new Error(`no running im-not-llm daemon serves model ${config.model}; ${INL_DAEMON_HINT}`);
+  return new ServerEmbedder(inlServerConfig(config, daemon));
+}
+
 export async function createEmbedder(config?: EmbedderConfig): Promise<Embedder> {
   if (config?.provider === "loopback-http") return new LoopbackHttpEmbedder(config);
   if (config?.provider === "tei" || config?.provider === "openai") return new ServerEmbedder(config);
   if (config?.provider === "legacy-onnx") return EmbeddingGemma.create();
   if (config?.provider === "native") return NativeEmbedder.create(config);
+  if (config?.provider === "inl") return createInlEmbedder(config);
   if (config?.provider === "mock") return new TestEmbedder();
   if (process.env.MAILCRAWL_EMBEDDER === "mock" || process.env.NODE_ENV === "test") return new TestEmbedder();
-  return NativeEmbedder.create(defaultNativeConfig());
+  return createInlEmbedder(defaultInlConfig());
 }
 
-/**
- * Embedder identity for persistence (issue #39: identity is data). Pure and
- * synchronous: never loads the model.
- */
+function reachesInlSpace(config: EmbedderConfig | undefined): boolean {
+  if (config?.provider === "inl") return true;
+  if (config?.provider !== "openai" || config.model.toLowerCase() !== DEFAULT_NATIVE_MODEL.toLowerCase()) return false;
+  try {
+    const url = new URL(config.url);
+    const host = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
+    return url.protocol === "http:" && ["127.0.0.1", "localhost", "::1"].includes(host);
+  } catch {
+    return false;
+  }
+}
+
 export function embedderIdentity(config?: EmbedderConfig): EmbedderIdentity {
+  if (config === undefined && process.env.MAILCRAWL_EMBEDDER !== "mock" && process.env.NODE_ENV !== "test") return inlIdentity(DEFAULT_NATIVE_MODEL, undefined);
+  if (!reachesInlSpace(config)) return embedderIdentityOf(config);
+  const model = config && "model" in config ? config.model : DEFAULT_NATIVE_MODEL;
+  return inlIdentity(model, config && "passagePrefix" in config ? config.passagePrefix : undefined);
+}
+
+function inlIdentity(model: string, passagePrefix: string | undefined): EmbedderIdentity {
+  const bare = model.replace(/^native:/, "");
+  return { provider: "inl", model: bare, dimension: nativeModelProfile(bare).dimension, passagePrefix, runtimeBuild: RUNTIME_BUILD_INL };
+}
+
+function embedderIdentityOf(config?: EmbedderConfig): EmbedderIdentity {
   switch (config?.provider) {
     case "loopback-http":
       return {
@@ -400,16 +535,10 @@ export function embedderIdentity(config?: EmbedderConfig): EmbedderIdentity {
       if (process.env.MAILCRAWL_EMBEDDER === "mock" || process.env.NODE_ENV === "test") {
         return { provider: "mock", model: "hash-128", dimension: 128, runtimeBuild: RUNTIME_BUILD_MOCK };
       }
-      return {
-        provider: "native",
-        model: `native:${DEFAULT_NATIVE_MODEL}`,
-        dimension: nativeModelProfile(DEFAULT_NATIVE_MODEL).dimension,
-        runtimeBuild: RUNTIME_BUILD_NATIVE,
-      };
+      return inlIdentity(DEFAULT_NATIVE_MODEL, undefined);
   }
 }
 
-/** Human-readable one-line identity (kept stable for CLI output and tests). */
 export function embeddingModelName(config?: EmbedderConfig): string {
   if (config?.provider === "loopback-http") {
     return `loopback-http:${config.model}:${config.dimension}:${config.url}:${config.queryPrefix ?? ""}:${config.passagePrefix ?? ""}:${config.timeoutMs ?? 30_000}`;
@@ -417,19 +546,16 @@ export function embeddingModelName(config?: EmbedderConfig): string {
   return embedderIdentityLabel(embedderIdentity(config));
 }
 
-/** `provider:model:dimension`, without doubling the native model id prefix. */
 export function embedderIdentityLabel(identity: EmbedderIdentity): string {
   const model = identity.model.startsWith("native:") ? identity.model.slice("native:".length) : identity.model;
   return `${identity.provider}:${model}:${identity.dimension}`;
 }
 
-/** Batch size for the index loop; native defaults to the MinSync-style 4, others to 32. */
 export function embeddingBatchSize(config?: EmbedderConfig): number {
   if (config?.provider === "native") return config.batchSize ?? DEFAULT_NATIVE_BATCH_SIZE;
   return config?.batchSize ?? DEFAULT_BATCH_SIZE;
 }
 
-/** Builds the embedder config from the environment (no flags needed for the default native path). */
 export function embedderConfigFromEnvironment(): EmbedderConfig | undefined {
   if (process.env.MAILCRAWL_EMBEDDER === "mock") return { provider: "mock" };
   const provider = process.env.MAILCRAWL_EMBEDDER_PROVIDER;
@@ -448,8 +574,43 @@ export function embedderConfigFromEnvironment(): EmbedderConfig | undefined {
   if (provider === "legacy-onnx") {
     return { provider: "legacy-onnx", batchSize: batchFromEnvironment() };
   }
-  if (provider !== undefined && provider !== "native") throw new Error(`unsupported MAILCRAWL_EMBEDDER_PROVIDER: ${provider}`);
+  if (provider === "tei" || provider === "openai") {
+    const url = process.env.MAILCRAWL_EMBED_URL;
+    const model = process.env.MAILCRAWL_EMBED_MODEL;
+    const dimension = Number(process.env.MAILCRAWL_EMBED_DIM);
+    if (!url || !model || !Number.isInteger(dimension) || dimension <= 0) throw new Error(`MAILCRAWL_EMBED_URL, MAILCRAWL_EMBED_MODEL, and MAILCRAWL_EMBED_DIM are required for ${provider}`);
+    return {
+      provider, url, model, dimension,
+      queryPrefix: process.env.MAILCRAWL_QUERY_PREFIX,
+      passagePrefix: process.env.MAILCRAWL_PASSAGE_PREFIX,
+      timeoutMs: process.env.MAILCRAWL_EMBED_TIMEOUT ? Number(process.env.MAILCRAWL_EMBED_TIMEOUT) : undefined,
+      batchSize: batchFromEnvironment(),
+      apiKeyEnv: process.env.MAILCRAWL_EMBED_API_KEY_ENV,
+      allowRemote: ["1", "true"].includes(process.env.MAILCRAWL_EMBED_ALLOW_REMOTE ?? ""),
+    };
+  }
+  if (provider !== undefined && provider !== "native" && provider !== "inl") throw new Error(`unsupported MAILCRAWL_EMBEDDER_PROVIDER: ${provider}`);
   const model = process.env.MAILCRAWL_NATIVE_MODEL ?? DEFAULT_NATIVE_MODEL;
+  if (provider === "inl") {
+    return {
+      provider: "inl",
+      model,
+      batchSize: batchFromEnvironment(),
+      queryPrefix: process.env.MAILCRAWL_QUERY_PREFIX,
+      passagePrefix: process.env.MAILCRAWL_PASSAGE_PREFIX,
+      timeoutMs: process.env.MAILCRAWL_EMBED_TIMEOUT ? Number(process.env.MAILCRAWL_EMBED_TIMEOUT) : undefined,
+    };
+  }
+  if (provider === undefined) {
+    return {
+      provider: "inl",
+      model,
+      batchSize: batchFromEnvironment(),
+      queryPrefix: process.env.MAILCRAWL_QUERY_PREFIX,
+      passagePrefix: process.env.MAILCRAWL_PASSAGE_PREFIX,
+      timeoutMs: process.env.MAILCRAWL_EMBED_TIMEOUT ? Number(process.env.MAILCRAWL_EMBED_TIMEOUT) : undefined,
+    };
+  }
   return {
     provider: "native",
     model,
@@ -471,8 +632,6 @@ function batchFromEnvironment(): number | undefined {
 }
 
 export function parseNativeDevice(value: string): NativeEmbedderConfig["device"] {
-  // "metal" is accepted as a MinSync-vocabulary alias for the WebGPU device,
-  // which ONNX Runtime backs with Metal on Apple Silicon.
   if (value === "metal") return "webgpu";
   if (value === "auto" || value === "cpu" || value === "webgpu") return value;
   throw new Error(`invalid native device '${value}': expected auto, cpu, webgpu, or metal`);
@@ -484,16 +643,10 @@ export function parseNativeDtype(value: string): NativeDtype {
   throw new Error(`invalid native dtype '${value}': expected ${allowed.join(", ")}`);
 }
 
-/** Legacy config helper used by tests: the pre-#39 default profile. */
 export function legacyEmbedderConfig(): LegacyOnnxConfig {
   return { provider: "legacy-onnx" };
 }
 
-/**
- * Identity of vectors persisted by pre-#39 mailcrawl (JSON-in-SQLite),
- * recoverable only when the legacy EmbeddingGemma profile is explicitly active.
- * Returns undefined for any other stored model, forcing a rebuild.
- */
 export function legacyEmbedderIdentity(model: string, dimension: number): EmbedderIdentity | undefined {
   if (model !== LEGACY_MODEL) return undefined;
   return {
