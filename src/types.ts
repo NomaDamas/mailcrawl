@@ -56,6 +56,7 @@ export interface ServerEmbedderConfig {
   batchSize?: number;
   apiKeyEnv?: string;
   allowRemote?: boolean;
+  truncate?: boolean;
 }
 
 export type EmbedderConfig = NativeEmbedderConfig | InlEmbedderConfig | LegacyOnnxConfig | LoopbackHttpConfig | ServerEmbedderConfig | MockEmbedderConfig;

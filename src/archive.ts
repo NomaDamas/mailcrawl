@@ -6,13 +6,17 @@ import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesCheckpoint, FilesSna
 import { buildChunks } from "./chunk.js";
 import { normalizeMessage } from "./normalize.js";
 import { scopedId, snippet } from "./util.js";
-import { createEmbedder, embedderIdentity, embedderIdentityLabel, embeddingBatchSize, legacyEmbedderIdentity, LEGACY_EMBEDDING_MODEL, type Embedder } from "./embedding.js";
+import { createEmbedder, EmbedderRequestError, embedderIdentity, embedderIdentityLabel, embeddingBatchSize, legacyEmbedderIdentity, LEGACY_EMBEDDING_MODEL, type Embedder } from "./embedding.js";
 import { LanceSemanticStore, MemorySemanticStore, sameEmbedder, type SemanticStore } from "./semantic-store.js";
 import { createLexicalAnalyzers, languagesForText, lexicalFields, LEXICAL_ANALYZER_VERSION, tokenizeForLanguage, type LexicalAnalyzers } from "./lexical.js";
+
+const EMBED_ERROR_SAMPLES = 3;
 
 export interface SemanticIndexReport {
   embedded: number;
   reused: number;
+  failed: number;
+  errors: string[];
   archiveRevision: string;
   rebuilt: boolean;
 }
@@ -24,6 +28,7 @@ export interface SemanticSummary {
   dimension?: number;
   vectorCount: number;
   embeddingBacklog: number;
+  embeddingFailed: number;
   archiveRevision: string;
 }
 
@@ -79,7 +84,7 @@ export class Archive {
     return row?.source_hash;
   }
 
-  status(): { messageCount: number; chunkCount: number; embeddingBacklog: number; vectorCount: number; archiveRevision: string; fts: { status: "healthy" | "stale"; rows: number } } {
+  status(): { messageCount: number; chunkCount: number; embeddingBacklog: number; embeddingFailed: number; vectorCount: number; archiveRevision: string; fts: { status: "healthy" | "stale"; rows: number } } {
     const count = (table: "messages" | "chunks"): number =>
       Number((this.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count);
     const ftsRows = Number((this.db.prepare("SELECT COUNT(*) AS count FROM chunks_fts").get() as { count: number }).count);
@@ -89,6 +94,7 @@ export class Archive {
       messageCount: count("messages"),
       chunkCount,
       embeddingBacklog: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count),
+      embeddingFailed: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'failed'").get() as { count: number }).count),
       vectorCount: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'complete'").get() as { count: number }).count),
       archiveRevision: this.revision(),
       fts: { status: metadata?.version === LEXICAL_ANALYZER_VERSION && ftsRows === chunkCount ? "healthy" : "stale", rows: ftsRows },
@@ -97,7 +103,7 @@ export class Archive {
 
   async semanticSummary(): Promise<SemanticSummary> {
     const stats = this.status();
-    const base = { vectorCount: stats.vectorCount, embeddingBacklog: stats.embeddingBacklog, archiveRevision: stats.archiveRevision };
+    const base = { vectorCount: stats.vectorCount, embeddingBacklog: stats.embeddingBacklog, embeddingFailed: stats.embeddingFailed, archiveRevision: stats.archiveRevision };
     const store = await this.findStore();
     const identity = store?.readIdentity();
     if (!identity) {
@@ -109,7 +115,7 @@ export class Archive {
     const detail = { provider: identity.provider, model: identity.model, dimension: identity.dimension, ...base };
     if (!sameEmbedder(identity, embedderIdentity(this.embedderConfig))) return { status: "rebuild-required", ...detail };
     const stored = store ? await store.countRows() : 0;
-    if (stats.embeddingBacklog > 0) return { status: "interrupted", ...detail, vectorCount: stored };
+    if (stats.embeddingBacklog > 0 || stats.embeddingFailed > 0) return { status: "interrupted", ...detail, vectorCount: stored };
     if (stored !== stats.vectorCount) return { status: "corrupt", ...detail, vectorCount: stored };
     if (identity.indexedRevision && identity.indexedRevision !== stats.archiveRevision) return { status: "stale", ...detail };
     return { status: "healthy", ...detail };
@@ -394,7 +400,9 @@ export class Archive {
       store.writeIdentity(expected);
     }
     const completeQueueRow = this.db.prepare("UPDATE embedding_queue SET state = 'complete' WHERE chunk_id = ?");
+    const failQueueRow = this.db.prepare("UPDATE embedding_queue SET state = 'failed', attempts = attempts + 1 WHERE chunk_id = ?");
     const reconcile = this.db.transaction(() => {
+      this.db.prepare("UPDATE embedding_queue SET state = 'pending' WHERE state = 'failed'").run();
       this.db.prepare("DELETE FROM embedding_queue WHERE chunk_id NOT IN (SELECT chunk_id FROM chunks)").run();
       this.db.prepare(`INSERT INTO embedding_queue(chunk_id, content_hash, state, attempts)
         SELECT chunk_id, content_hash, 'pending', 0 FROM chunks
@@ -410,6 +418,8 @@ export class Archive {
     const queueQuery = this.db.prepare("SELECT content_hash, state FROM embedding_queue WHERE chunk_id = ?");
     let embedded = 0;
     let reused = 0;
+    let failed = 0;
+    const errors: string[] = [];
     let embedder: Embedder | undefined;
     for (let offset = 0; ; offset += batchSize) {
       const rows = pageQuery.all(batchSize, offset) as ChunkPageRow[];
@@ -427,19 +437,27 @@ export class Archive {
       }
       if (!batch.length) continue;
       embedder ??= await this.getEmbedder();
-      const vectors = await embedder.embedDocuments(batch.map((row) => row.text));
-      if (vectors.length !== batch.length) throw new Error("embedder returned an unexpected embedding count");
-      const docs = batch.map((row, index) => ({
-        chunkId: row.chunk_id,
-        vector: vectors[index],
-        contentHash: row.content_hash,
-        accountId: row.account_id,
-        mailbox: row.mailbox,
-        threadId: row.thread_id,
-        messageId: row.message_id,
-        date: row.date,
-        fromAddress: row.from_address,
-      }));
+      const { vectors, rejections } = await this.embedPageIsolated(embedder, batch);
+      for (const rejection of rejections) {
+        failQueueRow.run(rejection.chunkId);
+        failed++;
+        if (errors.length < EMBED_ERROR_SAMPLES) errors.push(`${rejection.chunkId}: ${rejection.error}`);
+      }
+      const docs = batch.flatMap((row, index) => {
+        const vector = vectors[index];
+        return vector ? [{
+          chunkId: row.chunk_id,
+          vector,
+          contentHash: row.content_hash,
+          accountId: row.account_id,
+          mailbox: row.mailbox,
+          threadId: row.thread_id,
+          messageId: row.message_id,
+          date: row.date,
+          fromAddress: row.from_address,
+        }] : [];
+      });
+      if (!docs.length) continue;
       await store.upsert(docs);
       const commit = this.db.transaction(() => {
         for (const doc of docs) {
@@ -451,7 +469,23 @@ export class Archive {
     }
     const identity = store.readIdentity();
     if (identity) store.writeIdentity({ ...identity, indexedRevision: this.revision() });
-    return { embedded, reused, archiveRevision: this.revision(), rebuilt };
+    return { embedded, reused, failed, errors, archiveRevision: this.revision(), rebuilt };
+  }
+
+  private async embedPageIsolated(embedder: Embedder, batch: ChunkPageRow[]): Promise<{ vectors: (number[] | undefined)[]; rejections: { chunkId: string; error: string }[] }> {
+    try {
+      const vectors = await embedder.embedDocuments(batch.map((row) => row.text));
+      if (vectors.length !== batch.length) throw new Error("embedder returned an unexpected embedding count");
+      return { vectors, rejections: [] };
+    } catch (error) {
+      const rejection = error instanceof EmbedderRequestError && error.status >= 400 && error.status < 500 ? error : undefined;
+      if (!rejection) throw error;
+      if (batch.length === 1) return { vectors: [undefined], rejections: [{ chunkId: batch[0].chunk_id, error: rejection.message }] };
+      const mid = Math.ceil(batch.length / 2);
+      const left = await this.embedPageIsolated(embedder, batch.slice(0, mid));
+      const right = await this.embedPageIsolated(embedder, batch.slice(mid));
+      return { vectors: [...left.vectors, ...right.vectors], rejections: [...left.rejections, ...right.rejections] };
+    }
   }
 
   private async sweepOrphanedVectors(store: SemanticStore): Promise<void> {

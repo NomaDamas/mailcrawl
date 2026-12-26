@@ -9,6 +9,13 @@ export interface Embedder {
   embedQuery(query: string): Promise<number[]>;
 }
 
+export class EmbedderRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "EmbedderRequestError";
+  }
+}
+
 interface NativeModelProfile {
   repo: string;
   dimension: number;
@@ -281,7 +288,7 @@ class LoopbackHttpEmbedder implements Embedder {
         body: JSON.stringify({ model: this.config.model, texts }),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`embedding provider returned HTTP ${response.status}`);
+      if (!response.ok) throw new EmbedderRequestError(response.status, `embedding provider returned HTTP ${response.status}`);
       const payload = await response.json() as { embeddings?: unknown };
       if (!Array.isArray(payload.embeddings) || payload.embeddings.length !== texts.length) throw new Error("embedding provider returned invalid embeddings");
       const vectors = payload.embeddings as number[][];
@@ -337,7 +344,7 @@ class ServerEmbedder implements Embedder {
     try {
       return await this.request(texts);
     } catch (error) {
-      if (!(error instanceof EmbeddingRejectedError)) throw error;
+      if (!(error instanceof EmbedderRequestError) || error.status !== 413) throw error;
       if (texts.length > 1) {
         const middle = Math.ceil(texts.length / 2);
         return [...await this.requestFitting(texts.slice(0, middle)), ...await this.requestFitting(texts.slice(middle))];
@@ -361,13 +368,10 @@ class ServerEmbedder implements Embedder {
     try {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
-      const body = this.config.provider === "tei" ? { inputs: texts } : { model: this.config.model, input: texts };
+      const truncate = this.config.truncate ? { truncate: true } : {};
+      const body = this.config.provider === "tei" ? { inputs: texts, ...truncate } : { model: this.config.model, input: texts, ...truncate };
       const response = await fetch(this.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
-      // Status only: response bodies may echo credentials.
-      if (!response.ok) {
-        if (response.status === 413) throw new EmbeddingRejectedError(response.status);
-        throw new Error(`embedding provider returned HTTP ${response.status}`);
-      }
+      if (!response.ok) throw new EmbedderRequestError(response.status, `embedding provider returned HTTP ${response.status}`);
       const payload: unknown = await response.json();
       return this.config.provider === "tei"
         ? teiVectors(payload, texts.length, this.config.dimension)
@@ -375,13 +379,6 @@ class ServerEmbedder implements Embedder {
     } finally {
       clearTimeout(timeout);
     }
-  }
-}
-
-class EmbeddingRejectedError extends Error {
-  constructor(readonly status: number) {
-    super(`embedding provider returned HTTP ${status}`);
-    this.name = "EmbeddingRejectedError";
   }
 }
 
