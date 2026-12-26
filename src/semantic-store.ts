@@ -1,7 +1,7 @@
-import * as arrow from "apache-arrow";
+import type * as arrow from "apache-arrow";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as lancedb from "@lancedb/lancedb";
+import type * as lancedb from "@lancedb/lancedb";
 import type { EmbedderIdentity, SearchFilters } from "./types.js";
 
 export const SEMANTIC_TABLE = "semantic";
@@ -79,7 +79,8 @@ export class LanceSemanticStore implements SemanticStore {
   static async open(dataDir: string, dimension: number): Promise<LanceSemanticStore> {
     validateDimension(dimension);
     mkdirSync(dataDir, { recursive: true });
-    const db = await lancedb.connect(dataDir);
+    const lancedbModule = await import("@lancedb/lancedb");
+    const db = await lancedbModule.connect(dataDir);
     const store = new LanceSemanticStore(db, join(dataDir, SEMANTIC_IDENTITY_FILE), dimension);
     await store.ensureTable(dimension);
     return store;
@@ -109,7 +110,7 @@ export class LanceSemanticStore implements SemanticStore {
     validateDimension(dimension);
     this.dimension = dimension;
     if (!(await this.db.tableNames()).includes(SEMANTIC_TABLE)) {
-      await this.db.createTable(SEMANTIC_TABLE, emptySchemaTable(dimension), { mode: "create" });
+      await this.db.createTable(SEMANTIC_TABLE, await emptySchemaTable(dimension), { mode: "create" });
     }
     this.table ??= await this.db.openTable(SEMANTIC_TABLE);
   }
@@ -197,17 +198,18 @@ function readIdentityFile(path: string): EmbedderIdentity | undefined {
   }
 }
 
-function emptySchemaTable(dimension: number): arrow.Table {
-  return new arrow.Table(new arrow.Schema([
-    new arrow.Field("chunk_id", new arrow.Utf8(), true),
-    new arrow.Field("vector", new arrow.FixedSizeList(dimension, new arrow.Field("item", new arrow.Float32(), true)), true),
-    new arrow.Field("content_hash", new arrow.Utf8(), true),
-    new arrow.Field("account_id", new arrow.Utf8(), true),
-    new arrow.Field("mailbox", new arrow.Utf8(), true),
-    new arrow.Field("thread_id", new arrow.Utf8(), true),
-    new arrow.Field("message_id", new arrow.Utf8(), true),
-    new arrow.Field("date", new arrow.Utf8(), true),
-    new arrow.Field("from_address", new arrow.Utf8(), true),
+async function emptySchemaTable(dimension: number): Promise<arrow.Table> {
+  const arrowModule = await import("apache-arrow");
+  return new arrowModule.Table(new arrowModule.Schema([
+    new arrowModule.Field("chunk_id", new arrowModule.Utf8(), true),
+    new arrowModule.Field("vector", new arrowModule.FixedSizeList(dimension, new arrowModule.Field("item", new arrowModule.Float32(), true)), true),
+    new arrowModule.Field("content_hash", new arrowModule.Utf8(), true),
+    new arrowModule.Field("account_id", new arrowModule.Utf8(), true),
+    new arrowModule.Field("mailbox", new arrowModule.Utf8(), true),
+    new arrowModule.Field("thread_id", new arrowModule.Utf8(), true),
+    new arrowModule.Field("message_id", new arrowModule.Utf8(), true),
+    new arrowModule.Field("date", new arrowModule.Utf8(), true),
+    new arrowModule.Field("from_address", new arrowModule.Utf8(), true),
   ]));
 }
 
