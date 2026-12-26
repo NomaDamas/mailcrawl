@@ -12,7 +12,6 @@ export const LEXICAL_ANALYZER_VERSION = "kiwi-nlp@0.24.x+kagome-ipa-search+gse-s
 export const LIGHTWEIGHT_LEXICAL_ANALYZER_VERSION = "cjk-bigram-unigram-v1+arabic-light-v1";
 
 const LOW_SPEC_LEXICAL_RAM_THRESHOLD_BYTES = 10 * 1024 ** 3;
-const KOREAN_UNAMBIGUOUS_PARTICLES = ["에서", "으로", "까지", "부터", "에게", "한테", "은", "는", "을", "를", "의"] as const;
 
 export type ResolvedLexicalMode = "mock" | "lightweight" | "kiwi";
 
@@ -214,15 +213,6 @@ class HelperAnalyzer {
   }
 }
 
-function stripKoreanParticle(run: string): string {
-  for (const particle of KOREAN_UNAMBIGUOUS_PARTICLES) {
-    if (run.length >= particle.length + 2 && run.endsWith(particle)) {
-      return run.slice(0, run.length - particle.length);
-    }
-  }
-  return run;
-}
-
 function emitBigramOrUnigram(run: string, out: string[]): void {
   const chars = [...run];
   if (chars.length === 1) {
@@ -241,9 +231,7 @@ export function tokenizeLightweight(language: LexicalLanguage, text: string): st
   if (!segments) return "";
   const tokens: string[] = [];
   for (const segment of segments) {
-    if (/^[\uac00-\ud7a3]+$/u.test(segment)) {
-      emitBigramOrUnigram(stripKoreanParticle(segment), tokens);
-    } else if (/^[\u3040-\u30ff\u4e00-\u9fff]+$/u.test(segment)) {
+    if (/^[\uac00-\ud7a3\u3040-\u30ff\u4e00-\u9fff]+$/u.test(segment)) {
       emitBigramOrUnigram(segment, tokens);
     } else {
       tokens.push(segment);
