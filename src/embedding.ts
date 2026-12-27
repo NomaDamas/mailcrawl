@@ -1,8 +1,39 @@
 import { readdirSync, readFileSync, type Dirent } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { join } from "node:path";
-import { pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
+import type { FeatureExtractionPipeline } from "@huggingface/transformers";
 import type { EmbedderConfig, EmbedderIdentity, InlEmbedderConfig, LegacyOnnxConfig, LoopbackHttpConfig, NativeDtype, NativeEmbedderConfig, ServerEmbedderConfig } from "./types.js";
+
+const GIB = 1024 ** 3;
+export const MIN_NATIVE_ONNX_RAM_BYTES = 12 * GIB;
+export const MIN_LEGACY_ONNX_RAM_BYTES = 10 * GIB;
+
+export interface StandaloneOnnxMemoryCheck {
+  totalMemBytes?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function standaloneOnnxMinMemoryBytes(provider: "native" | "legacy-onnx"): number {
+  return provider === "native" ? MIN_NATIVE_ONNX_RAM_BYTES : MIN_LEGACY_ONNX_RAM_BYTES;
+}
+
+export function assertStandaloneOnnxMemory(
+  provider: "native" | "legacy-onnx",
+  options: StandaloneOnnxMemoryCheck = {},
+): void {
+  const env = options.env ?? process.env;
+  const override = (env.MAILCRAWL_ALLOW_LOW_MEM_ONNX ?? "").toLowerCase();
+  if (override === "1" || override === "true") return;
+  const totalBytes = options.totalMemBytes ?? totalmem();
+  const requiredBytes = standaloneOnnxMinMemoryBytes(provider);
+  if (totalBytes < requiredBytes) {
+    const detectedGiB = (totalBytes / GIB).toFixed(1);
+    const requiredGiB = (requiredBytes / GIB).toFixed(0);
+    throw new Error(
+      `standalone ${provider} ONNX embedder requires at least ${requiredGiB} GiB RAM (detected ${detectedGiB} GiB) to prevent OOM; use --provider inl (inl serve), --mode bm25/grep, or set MAILCRAWL_ALLOW_LOW_MEM_ONNX=1 to override`,
+    );
+  }
+}
 
 export interface Embedder {
   embedDocuments(texts: string[]): Promise<number[][]>;
@@ -169,6 +200,7 @@ class NativeEmbedder implements Embedder {
 
   static async create(config: NativeEmbedderConfig): Promise<NativeEmbedder> {
     if (!Number.isInteger(config.batchSize) || config.batchSize <= 0) throw new Error("native embedder batch_size must be a positive integer");
+    assertStandaloneOnnxMemory("native");
     return new NativeEmbedder(config, nativeModelProfile(config.model));
   }
 
@@ -180,9 +212,12 @@ class NativeEmbedder implements Embedder {
     if (!texts.length) return [];
     const model = await this.load();
     const prefix = this.config.passagePrefix ?? "";
+    const effectiveBatchSize = this.modelDevice === "cpu" && totalmem() <= 16 * GIB
+      ? Math.min(this.config.batchSize, 2)
+      : this.config.batchSize;
     const vectors: number[][] = [];
-    for (let offset = 0; offset < texts.length; offset += this.config.batchSize) {
-      const batch = texts.slice(offset, offset + this.config.batchSize).map((text) => prefix + text);
+    for (let offset = 0; offset < texts.length; offset += effectiveBatchSize) {
+      const batch = texts.slice(offset, offset + effectiveBatchSize).map((text) => prefix + text);
       const output = await model(batch, { pooling: this.profile.pooling, normalize: true });
       const batchVectors = output.tolist() as number[][];
       if (batchVectors.length !== batch.length) throw new Error("native embedder returned an unexpected embedding count");
@@ -215,8 +250,9 @@ class NativeEmbedder implements Embedder {
     return this.model;
   }
 
-  private buildSession(device: "webgpu" | "cpu"): Promise<FeatureExtractionPipeline> {
+  private async buildSession(device: "webgpu" | "cpu"): Promise<FeatureExtractionPipeline> {
     const dtype = this.config.dtype ?? (device === "webgpu" ? "q4f16" : "q8");
+    const { pipeline } = await import("@huggingface/transformers");
     return pipeline("feature-extraction", this.profile.repo, { device, dtype });
   }
 
@@ -234,6 +270,8 @@ class EmbeddingGemma implements Embedder {
   private constructor(private readonly model: FeatureExtractionPipeline) {}
 
   static async create(): Promise<EmbeddingGemma> {
+    assertStandaloneOnnxMemory("legacy-onnx");
+    const { pipeline } = await import("@huggingface/transformers");
     const model = await pipeline("feature-extraction", LEGACY_MODEL, {
       dtype: "q8",
       device: "cpu",

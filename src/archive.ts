@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { totalmem } from "node:os";
 import { dirname } from "node:path";
 import type { Chunk, EmbedderConfig, EmbedderIdentity, FilesCheckpoint, FilesSnapshot, GrepHit, GrepOptions, LexicalLanguage, MailMessage, NormalizedMessage, SearchFilters, SearchHit, SourceFileState, SyncOptions, SyncReport } from "./types.js";
 import { buildChunks } from "./chunk.js";
@@ -8,9 +9,21 @@ import { normalizeMessage } from "./normalize.js";
 import { scopedId, snippet } from "./util.js";
 import { createEmbedder, EmbedderRequestError, embedderIdentity, embedderIdentityLabel, embeddingBatchSize, legacyEmbedderIdentity, LEGACY_EMBEDDING_MODEL, type Embedder } from "./embedding.js";
 import { LanceSemanticStore, MemorySemanticStore, sameEmbedder, type SemanticStore } from "./semantic-store.js";
-import { createLexicalAnalyzers, languagesForText, lexicalFields, LEXICAL_ANALYZER_VERSION, tokenizeForLanguage, type LexicalAnalyzers } from "./lexical.js";
+import { activeLexicalAnalyzerVersion, createLexicalAnalyzers, languagesForText, lexicalFields, type LexicalAnalyzers } from "./lexical.js";
 
 const EMBED_ERROR_SAMPLES = 3;
+const SQLITE_BUSY_TIMEOUT_MS = 5_000;
+const SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
+const SQLITE_LOW_MEM_THRESHOLD_BYTES = 10 * 1024 ** 3;
+const SQLITE_LOW_MEM_CACHE_KIB = -8_000;
+const SQLITE_DEFAULT_CACHE_KIB = -16_000;
+const WAL_CHECKPOINT_WRITE_THRESHOLD = 50;
+
+function sqliteCacheSizeKiB(): number {
+  return totalmem() <= SQLITE_LOW_MEM_THRESHOLD_BYTES
+    ? SQLITE_LOW_MEM_CACHE_KIB
+    : SQLITE_DEFAULT_CACHE_KIB;
+}
 
 export interface SemanticIndexReport {
   embedded: number;
@@ -38,22 +51,31 @@ export class Archive {
   private lexicalByLanguage = new Map<LexicalLanguage, LexicalAnalyzers>();
   private operationTail: Promise<void> = Promise.resolve();
   private lexicalRebuildRequired: boolean;
+  private readonly lexicalVersion: string;
   private readonly embedderConfig?: EmbedderConfig;
   private readonly dataDir?: string;
+  private readonly isFileBacked: boolean;
+  private pendingCheckpointWrites = 0;
   private store?: SemanticStore;
 
   constructor(path = ":memory:", embedderConfig?: EmbedderConfig) {
     this.embedderConfig = embedderConfig;
-    this.dataDir = path === ":memory:" ? undefined : dirname(path);
+    this.isFileBacked = path !== ":memory:";
+    this.dataDir = this.isFileBacked ? dirname(path) : undefined;
+    this.lexicalVersion = activeLexicalAnalyzerVersion();
     this.db = new Database(path);
+    this.db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
     this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = NORMAL");
+    this.db.pragma(`journal_size_limit = ${SQLITE_JOURNAL_SIZE_LIMIT_BYTES}`);
+    this.db.pragma(`cache_size = ${sqliteCacheSizeKiB()}`);
     this.db.pragma("foreign_keys = ON");
     migrate(this.db);
     cleanupOrphanedSemanticRows(this.db);
     this.lexicalRebuildRequired = this.db.prepare("SELECT version FROM lexical_index_meta WHERE id = 1").get() === undefined;
     if (!this.lexicalRebuildRequired) {
       const row = this.db.prepare("SELECT version FROM lexical_index_meta WHERE id = 1").get() as { version: string };
-      this.lexicalRebuildRequired = row.version !== LEXICAL_ANALYZER_VERSION;
+      this.lexicalRebuildRequired = row.version !== this.lexicalVersion;
     }
     if (this.lexicalRebuildRequired) {
       for (const language of lexicalFields()) this.db.exec(`DELETE FROM chunks_fts_${language}`);
@@ -63,7 +85,20 @@ export class Archive {
   close(): void {
     for (const analyzer of this.lexicalByLanguage.values()) void analyzer.close();
     this.lexicalByLanguage.clear();
+    this.maybeCheckpoint(true);
     this.db.close();
+  }
+
+  private maybeCheckpoint(force = false): void {
+    if (!this.isFileBacked) return;
+    if (force ? this.pendingCheckpointWrites <= 0 : this.pendingCheckpointWrites < WAL_CHECKPOINT_WRITE_THRESHOLD) {
+      return;
+    }
+    try {
+      this.db.pragma("wal_checkpoint(PASSIVE)");
+      this.pendingCheckpointWrites = 0;
+    } catch {
+    }
   }
 
   async sync(messages: MailMessage[], options: SyncOptions = {}): Promise<SyncReport> {
@@ -97,7 +132,7 @@ export class Archive {
       embeddingFailed: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'failed'").get() as { count: number }).count),
       vectorCount: Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'complete'").get() as { count: number }).count),
       archiveRevision: this.revision(),
-      fts: { status: metadata?.version === LEXICAL_ANALYZER_VERSION && ftsRows === chunkCount ? "healthy" : "stale", rows: ftsRows },
+      fts: { status: metadata?.version === this.lexicalVersion && ftsRows === chunkCount ? "healthy" : "stale", rows: ftsRows },
     };
   }
 
@@ -199,12 +234,14 @@ export class Archive {
     transaction();
     this.db.prepare(`INSERT INTO lexical_index_meta(id, version, rebuilt_at)
       VALUES (1, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(id) DO UPDATE SET version=excluded.version, rebuilt_at=excluded.rebuilt_at`).run(LEXICAL_ANALYZER_VERSION);
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version, rebuilt_at=excluded.rebuilt_at`).run(this.lexicalVersion);
     this.lexicalRebuildRequired = false;
     for (const message of excluded) this.removeMessage(message.providerKey);
     let deleted = 0;
     if (options.filesCheckpoint) deleted += this.checkpointFiles(options.filesCheckpoint, policy);
     if (options.files) deleted += this.reconcileFiles(options.files, policy);
+    this.pendingCheckpointWrites += added + updated + deleted + excluded.length;
+    this.maybeCheckpoint();
     const chunks = Number((this.db.prepare("SELECT COUNT(*) AS count FROM chunks").get() as { count: number }).count);
     const backlog = Number((this.db.prepare("SELECT COUNT(*) AS count FROM embedding_queue WHERE state = 'pending'").get() as { count: number }).count);
     return {

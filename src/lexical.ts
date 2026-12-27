@@ -1,12 +1,43 @@
-import { KiwiBuilder, Match, type Kiwi } from "kiwi-nlp";
+import type { Kiwi } from "kiwi-nlp";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface, type Interface } from "node:readline";
 import { readFileSync, readdirSync } from "node:fs";
+import { totalmem } from "node:os";
 import { join } from "node:path";
+import { createInterface, type Interface } from "node:readline";
 import type { LexicalLanguage } from "./types.js";
 import { resolveKiwiModelDir, resolveKiwiWasmPath } from "./kiwi-runtime.js";
+import { KiwiDaemonClient, shouldUseKiwiDaemon } from "./kiwi-daemon.js";
 
 export const LEXICAL_ANALYZER_VERSION = "kiwi-nlp@0.24.x+kagome-ipa-search+gse-search+arabic-light-v1";
+export const LIGHTWEIGHT_LEXICAL_ANALYZER_VERSION = "cjk-bigram-unigram-v1+arabic-light-v1";
+
+const LOW_SPEC_LEXICAL_RAM_THRESHOLD_BYTES = 10 * 1024 ** 3;
+
+export type ResolvedLexicalMode = "mock" | "lightweight" | "kiwi";
+
+export function resolvedLexicalMode(
+  options: { env?: NodeJS.ProcessEnv; totalMemBytes?: number } = {},
+): ResolvedLexicalMode {
+  const env = options.env ?? process.env;
+  const raw = (env.MAILCRAWL_LEXICAL_MODE ?? "").toLowerCase();
+  if (raw === "mock") return "mock";
+  if (raw === "lightweight") return "lightweight";
+  if (raw === "kiwi") return "kiwi";
+  if (raw === "auto") {
+    const mem = options.totalMemBytes ?? totalmem();
+    return mem <= LOW_SPEC_LEXICAL_RAM_THRESHOLD_BYTES ? "lightweight" : "kiwi";
+  }
+  if (env.NODE_ENV === "test") return "mock";
+  return "kiwi";
+}
+
+export function activeLexicalAnalyzerVersion(
+  options: { env?: NodeJS.ProcessEnv; totalMemBytes?: number } = {},
+): string {
+  return resolvedLexicalMode(options) === "lightweight"
+    ? LIGHTWEIGHT_LEXICAL_ANALYZER_VERSION
+    : LEXICAL_ANALYZER_VERSION;
+}
 
 export function lexicalFields(): LexicalLanguage[] {
   return ["ko", "ja", "zh", "ar"];
@@ -26,20 +57,46 @@ export interface LexicalAnalyzers {
   close(): Promise<void>;
 }
 
+interface KoreanTokenizer {
+  tokenize(text: string): Promise<string>;
+  close(): Promise<void>;
+}
+
 export async function createLexicalAnalyzers(required: LexicalLanguage[] = lexicalFields()): Promise<LexicalAnalyzers> {
-  if (process.env.NODE_ENV === "test" || process.env.MAILCRAWL_LEXICAL_MODE === "mock") {
+  const mode = resolvedLexicalMode();
+  if (mode === "mock") {
     return { tokenize: async (language, text) => tokenizeMock(language, text), close: async () => undefined };
   }
+  if (mode === "lightweight") {
+    return { tokenize: async (language, text) => tokenizeLightweight(language, text), close: async () => undefined };
+  }
   return new ConfiguredAnalyzers(
-    required.includes("ko") ? await KiwiAnalyzer.create() : undefined,
+    required.includes("ko") ? await createKoreanTokenizer() : undefined,
     required.includes("ja") ? await HelperAnalyzer.create("ja", process.env.MAILCRAWL_JA_HELPER, "mailcrawl-ja") : undefined,
     required.includes("zh") ? await HelperAnalyzer.create("zh", process.env.MAILCRAWL_ZH_HELPER, "mailcrawl-zh") : undefined,
   );
 }
 
+async function createKoreanTokenizer(): Promise<KoreanTokenizer> {
+  const wasmPath = resolveKiwiWasmPath();
+  const modelDir = await resolveKiwiModelDir();
+  const loadTypoDict = ["1", "true"].includes((process.env.MAILCRAWL_KIWI_LOAD_TYPO_DICT ?? "").toLowerCase());
+  const loadMultiDict = ["1", "true"].includes((process.env.MAILCRAWL_KIWI_LOAD_MULTI_DICT ?? "").toLowerCase());
+  if (shouldUseKiwiDaemon()) {
+    const client = await KiwiDaemonClient.tryConnect({
+      wasmPath,
+      modelDir,
+      loadTypoDict,
+      loadMultiDict,
+    });
+    if (client) return client;
+  }
+  return KiwiAnalyzer.create({ wasmPath, modelDir, loadTypoDict, loadMultiDict });
+}
+
 class ConfiguredAnalyzers implements LexicalAnalyzers {
   constructor(
-    private readonly korean?: KiwiAnalyzer,
+    private readonly korean?: KoreanTokenizer,
     private readonly japanese?: HelperAnalyzer,
     private readonly chinese?: HelperAnalyzer,
   ) {}
@@ -56,24 +113,41 @@ class ConfiguredAnalyzers implements LexicalAnalyzers {
   }
 }
 
-class KiwiAnalyzer {
-  private constructor(private readonly kiwi: Kiwi) {}
+class KiwiAnalyzer implements KoreanTokenizer {
+  private constructor(
+    private readonly kiwi: Kiwi,
+    private readonly matchFlags: number,
+  ) {}
 
-  static async create(): Promise<KiwiAnalyzer> {
-    const wasmPath = resolveKiwiWasmPath();
-    const modelDir = await resolveKiwiModelDir();
-    const builder = await KiwiBuilder.create(wasmPath);
+  static async create(options: {
+    wasmPath: string;
+    modelDir: string;
+    loadTypoDict: boolean;
+    loadMultiDict: boolean;
+  }): Promise<KiwiAnalyzer> {
+    const { KiwiBuilder, Match } = await import("kiwi-nlp");
+    const skipped = new Set<string>();
+    if (!options.loadTypoDict) skipped.add("typo.dict");
+    if (!options.loadMultiDict) skipped.add("multi.dict");
+    const builder = await KiwiBuilder.create(options.wasmPath);
     const modelFiles = Object.fromEntries(
-      readdirSync(modelDir, { withFileTypes: true })
-        .filter((entry) => entry.isFile())
-        .map((entry) => [entry.name, readFileSync(join(modelDir, entry.name))]),
+      readdirSync(options.modelDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && !skipped.has(entry.name))
+        .map((entry) => [entry.name, readFileSync(join(options.modelDir, entry.name))]),
     );
-    if (!Object.keys(modelFiles).length) throw new Error(`Korean Kiwi model directory is empty: ${modelDir}`);
-    return new KiwiAnalyzer(await builder.build({ modelFiles, modelType: "cong", loadDefaultDict: true, loadTypoDict: true }));
+    if (!Object.keys(modelFiles).length) throw new Error(`Korean Kiwi model directory is empty: ${options.modelDir}`);
+    const kiwi = await builder.build({
+      modelFiles,
+      modelType: "cong",
+      loadDefaultDict: true,
+      loadTypoDict: options.loadTypoDict,
+      loadMultiDict: options.loadMultiDict,
+    });
+    return new KiwiAnalyzer(kiwi, Match.allWithNormalizing);
   }
 
   async tokenize(text: string): Promise<string> {
-    return this.kiwi.tokenize(text, Match.allWithNormalizing).map((token) => token.str).join(" ");
+    return this.kiwi.tokenize(text, this.matchFlags).map((token) => token.str).join(" ");
   }
 
   async close(): Promise<void> {}
@@ -137,6 +211,33 @@ class HelperAnalyzer {
       this.process.once("error", reject);
     });
   }
+}
+
+function emitBigramOrUnigram(run: string, out: string[]): void {
+  const chars = [...run];
+  if (chars.length === 1) {
+    out.push(chars[0]!);
+    return;
+  }
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    out.push(chars[i]! + chars[i + 1]!);
+  }
+}
+
+export function tokenizeLightweight(language: LexicalLanguage, text: string): string {
+  if (language === "ar") return tokenizeArabic(text);
+  const normalized = text.normalize("NFKC").toLocaleLowerCase();
+  const segments = normalized.match(/[\uac00-\ud7a3]+|[\u3040-\u30ff\u4e00-\u9fff]+|[a-z0-9]+/gu);
+  if (!segments) return "";
+  const tokens: string[] = [];
+  for (const segment of segments) {
+    if (/^[\uac00-\ud7a3\u3040-\u30ff\u4e00-\u9fff]+$/u.test(segment)) {
+      emitBigramOrUnigram(segment, tokens);
+    } else {
+      tokens.push(segment);
+    }
+  }
+  return tokens.join(" ");
 }
 
 function tokenizeMock(language: LexicalLanguage, text: string): string {
